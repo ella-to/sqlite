@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sqlite realtime chat</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #3b82f6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.4 system-ui, sans-serif; height: 100vh; display: flex; flex-direction: column; }
+  header { padding: .6rem 1rem; border-bottom: 1px solid var(--line); display: flex; gap: 1rem; align-items: center; }
+  header .status { margin-left: auto; font-size: .85rem; opacity: .75; }
+  main { flex: 1; display: grid; grid-template-columns: 220px 1fr; min-height: 0; }
+  aside { border-right: 1px solid var(--line); padding: .5rem; overflow: auto; }
+  .room { display: flex; align-items: center; gap: .4rem; padding: .35rem .5rem; border-radius: 6px; cursor: pointer; }
+  .room.active { background: #3b82f622; }
+  .room .name { flex: 1; }
+  .room button { font-size: .75rem; }
+  section { display: flex; flex-direction: column; min-height: 0; }
+  #messages { flex: 1; overflow: auto; padding: 1rem; display: flex; flex-direction: column; gap: .35rem; }
+  .msg .who { font-weight: 600; margin-right: .4rem; }
+  .msg .when { font-size: .75rem; opacity: .6; margin-left: .4rem; }
+  .msg.mine .who { color: var(--accent); }
+  .note { opacity: .7; font-style: italic; text-align: center; }
+  form.send { display: flex; gap: .5rem; padding: .6rem; border-top: 1px solid var(--line); }
+  form.send input { flex: 1; }
+  input, select, button { font: inherit; padding: .35rem .6rem; }
+  #login { margin: auto; display: flex; flex-direction: column; gap: .6rem; width: 260px; }
+</style>
+</head>
+<body>
+<form id="login">
+  <h2>sqlite realtime chat</h2>
+  <input name="user" placeholder="your name" required autofocus>
+  <select name="role"><option value="user">user</option><option value="admin">admin (sees every room)</option></select>
+  <button>Enter</button>
+</form>
+
+<template id="app">
+  <header><strong>sqlite realtime chat</strong><span id="me"></span><span class="status" id="status">offline</span></header>
+  <main>
+    <aside id="rooms"></aside>
+    <section>
+      <div id="messages"><p class="note">Pick a room on the left.</p></div>
+      <form class="send" id="send"><input name="body" placeholder="Message" autocomplete="off" disabled><button disabled>Send</button></form>
+    </section>
+  </main>
+</template>
+
+<script>
+let token = null, me = null, role = null;
+let rooms = [], current = null;
+let roomStream = null, memberStream = null;
+
+const $ = (sel) => document.querySelector(sel);
+
+async function api(method, path, body) {
+  const res = await fetch(path, {
+    method,
+    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  if (!res.ok) throw new Error(await res.text());
+  return res.status === 204 ? null : res.json();
+}
+
+function status(text) { $('#status').textContent = text; }
+
+$('#login').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = new FormData(e.target);
+  me = form.get('user').trim(); role = form.get('role');
+  const res = await fetch('/api/login', { method: 'POST', body: JSON.stringify({ user: me, role }) });
+  token = (await res.json()).token;
+  e.target.remove();
+  document.body.append($('#app').content.cloneNode(true));
+  $('#me').textContent = `${me} (${role})`;
+  $('#send').addEventListener('submit', send);
+  await loadRooms();
+  watchMemberships();
+});
+
+async function loadRooms() {
+  rooms = await api('GET', '/api/rooms');
+  renderRooms();
+}
+
+function renderRooms() {
+  const box = $('#rooms');
+  box.replaceChildren();
+  for (const r of rooms) {
+    const row = document.createElement('div');
+    row.className = 'room' + (current === r.id ? ' active' : '');
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = '# ' + r.name;
+    const btn = document.createElement('button');
+    btn.textContent = r.member ? 'leave' : 'join';
+    btn.onclick = async (ev) => {
+      ev.stopPropagation();
+      await api('POST', `/api/rooms/${r.id}/${r.member ? 'leave' : 'join'}`);
+    };
+    row.onclick = () => openRoom(r.id);
+    row.append(name, btn);
+    box.append(row);
+  }
+}
+
+// Membership changes arrive live: our own rows only (policy "own memberships").
+function watchMemberships() {
+  memberStream?.close();
+  memberStream = new EventSource(`/realtime?table=room_members&access_token=${encodeURIComponent(token)}`);
+  memberStream.addEventListener('change', (e) => {
+    const ev = JSON.parse(e.data);
+    const row = ev.record ?? ev.old_record;
+    const room = rooms.find((r) => r.id === row.room_id);
+    if (!room || row.user_id !== me) return;
+    room.member = ev.type !== 'DELETE';
+    renderRooms();
+    if (room.id === current) openRoom(room.id); // re-check access
+  });
+}
+
+async function openRoom(id) {
+  current = id;
+  renderRooms();
+  roomStream?.close();
+  const list = $('#messages');
+  const input = $('#send input'), button = $('#send button');
+  let snapshot;
+  try {
+    // history and the matching change cursor come from one snapshot
+    snapshot = await api('GET', `/api/rooms/${id}/messages`);
+  } catch {
+    list.replaceChildren(note('Join this room to read it.'));
+    input.disabled = button.disabled = true;
+    status('not a member');
+    return;
+  }
+  list.replaceChildren(...snapshot.messages.map(renderMessage));
+  list.scrollTop = list.scrollHeight;
+  const member = rooms.find((r) => r.id === id)?.member;
+  input.disabled = button.disabled = !member;
+  subscribe(id, snapshot.cursor);
+}
+
+function subscribe(roomID, cursor) {
+  // EventSource cannot send headers: the token goes in the query string.
+  // since= makes the server replay anything committed after the snapshot;
+  // on reconnect the browser sends Last-Event-ID and resumes automatically.
+  const url = `/realtime?table=messages&messages.room_id=eq.${roomID}&since=${cursor}&access_token=${encodeURIComponent(token)}`;
+  const es = new EventSource(url);
+  roomStream = es;
+  es.addEventListener('ready', () => status('live'));
+  es.addEventListener('change', (e) => {
+    const ev = JSON.parse(e.data);
+    const list = $('#messages');
+    if (ev.type === 'INSERT') {
+      list.append(renderMessage(ev.record));
+      list.scrollTop = list.scrollHeight;
+    } else if (ev.type === 'DELETE') {
+      document.getElementById('m' + ev.old_record.id)?.remove();
+    }
+  });
+  // the cursor is too old (history pruned): reload the snapshot
+  es.addEventListener('reset', () => { es.close(); openRoom(roomID); });
+  es.onerror = () => status(es.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting…');
+}
+
+function renderMessage(m) {
+  const div = document.createElement('div');
+  div.className = 'msg' + (m.user_id === me ? ' mine' : '');
+  div.id = 'm' + m.id;
+  const who = document.createElement('span');
+  who.className = 'who';
+  who.textContent = m.user_id;
+  const body = document.createElement('span');
+  body.textContent = m.body;
+  const when = document.createElement('span');
+  when.className = 'when';
+  when.textContent = new Date(m.created_at).toLocaleTimeString();
+  div.append(who, body, when);
+  return div;
+}
+
+function note(text) {
+  const p = document.createElement('p');
+  p.className = 'note';
+  p.textContent = text;
+  return p;
+}
+
+async function send(e) {
+  e.preventDefault();
+  const input = e.target.body;
+  const body = input.value.trim();
+  if (!body || !current) return;
+  input.value = '';
+  try { await api('POST', `/api/rooms/${current}/messages`, { body }); }
+  catch (err) { alert(err.message); }
+}
+</script>
+</body>
+</html>
