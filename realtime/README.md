@@ -128,6 +128,16 @@ db.rows('cards')                                   // snapshot + live, by primar
 await db.call('move_card', { id: 7, lane: 'done' }) // resolves once db has the change
 ```
 
+TypeScript: copy [`js/realtime.d.ts`](js/realtime.d.ts) next to `realtime.js` and describe your tables and reducers to get typed rows, filters and calls:
+
+```ts
+type Schema = { cards: { id: number; lane: string; title: string } }
+type Reducers = { move_card: { id: number; lane: string } }
+const db = await connect<Schema, Reducers>({ url: '/realtime', callUrl: '/call', tables: ['cards'] })
+db.rows('cards')                                   // Schema['cards'][]
+await db.call('move_card', { id: 7, lane: 'done' }) // args checked against Reducers
+```
+
 Go:
 
 ```go
