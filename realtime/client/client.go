@@ -28,7 +28,8 @@ import (
 
 // Event is one event of the stream.
 type Event struct {
-	// Kind is the SSE event name: "change", "checkpoint" or "ready".
+	// Kind is the SSE event name: "change", "checkpoint", "ready" or
+	// "snapshot".
 	Kind      string
 	ID        int64           `json:"id"`
 	Table     string          `json:"table"`
@@ -36,9 +37,26 @@ type Event struct {
 	Record    json.RawMessage `json:"record"`
 	OldRecord json.RawMessage `json:"old_record"`
 	TS        int64           `json:"ts"`
+	// Tx is the transaction id of a change; the changes of a transaction
+	// arrive back to back.
+	Tx int64 `json:"tx"`
 	// Start is set on the "ready" event: the change id the subscription
 	// went live at.
 	Start int64 `json:"start"`
+	// Snapshot is set on a "ready" event that completes a snapshot.
+	Snapshot bool `json:"snapshot"`
+
+	// Seq, Key and Rows are set on "snapshot" events: a chunk of the
+	// visible rows of Table, whose primary key columns are Key. Seq 0
+	// starts a new snapshot.
+	Seq  int               `json:"seq"`
+	Key  []string          `json:"key"`
+	Rows []json.RawMessage `json:"rows"`
+
+	// EventID is the SSE id of the frame, 0 if it had none. Only the last
+	// change of a transaction carries one: it marks the transaction as
+	// complete and is the cursor to resume from.
+	EventID int64 `json:"-"`
 }
 
 // Time returns the commit time of a change.
@@ -107,6 +125,12 @@ func (q *Query) Where(table, column, op string, values ...any) *Query {
 	return q
 }
 
+// Snapshot asks for every visible row first (cache mode).
+func (q *Query) Snapshot() *Query {
+	q.v.Set("snapshot", "1")
+	return q
+}
+
 // Since resumes after the given change id (e.g. a Snapshot cursor).
 func (q *Query) Since(id int64) *Query {
 	q.v.Set("since", strconv.FormatInt(id, 10))
@@ -122,6 +146,13 @@ type config struct {
 	retries    int
 	retryDelay time.Duration
 	lastID     string
+
+	// Cache only
+	callURL  string
+	onInsert func(table string, row json.RawMessage)
+	onUpdate func(table string, old, new json.RawMessage)
+	onDelete func(table string, row json.RawMessage)
+	onTx     func(c *Cache, cursor int64)
 }
 
 // Option configures Subscribe.
@@ -214,7 +245,7 @@ func (s *Stream) Next() (*Event, error) {
 			return nil, err
 		}
 		switch s.msg.Event {
-		case "change", "checkpoint", "ready":
+		case "change", "checkpoint", "ready", "snapshot":
 		case "reset":
 			re := &ResetError{}
 			_ = json.Unmarshal([]byte(s.msg.Data), re)
@@ -229,8 +260,13 @@ func (s *Stream) Next() (*Event, error) {
 				return nil, fmt.Errorf("client: decode %s event: %w", s.msg.Event, err)
 			}
 		}
-		if ev.ID > 0 {
-			s.cursor = ev.ID
+		if s.msg.Id != "" {
+			id, err := strconv.ParseInt(s.msg.Id, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("client: bad event id %q", s.msg.Id)
+			}
+			ev.EventID = id
+			s.cursor = id
 		}
 		return ev, nil
 	}
@@ -246,8 +282,9 @@ func (s *Stream) NextChange() (*Event, error) {
 	}
 }
 
-// Cursor returns the id of the last change or checkpoint received. Persist
-// it and pass it to WithLastEventID to resume after a restart.
+// Cursor returns the last SSE id received: the end of the last complete
+// transaction or checkpoint. Persist it and pass it to WithLastEventID to
+// resume after a restart.
 func (s *Stream) Cursor() int64 { return s.cursor }
 
 // Close ends the stream.
