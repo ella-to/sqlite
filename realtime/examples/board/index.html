@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>realtime board</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --card: #8881; --accent: #3b82f6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.4 system-ui, sans-serif; }
+  header { display: flex; gap: 1rem; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--line); }
+  header .who { display: flex; gap: .3rem; flex-wrap: wrap; }
+  header .who span { padding: .1rem .5rem; border-radius: 99px; background: #22c55e33; font-size: .85rem; }
+  header .status { margin-left: auto; font-size: .85rem; opacity: .7; }
+  main { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; padding: 1rem; }
+  .lane { border: 1px solid var(--line); border-radius: 8px; padding: .6rem; min-height: 60vh; }
+  .lane h2 { margin: 0 0 .6rem; font-size: 1rem; text-transform: uppercase; letter-spacing: .05em; opacity: .7; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .5rem; margin-bottom: .5rem; }
+  .card .meta { font-size: .75rem; opacity: .6; }
+  .card .actions { display: flex; gap: .25rem; margin-top: .35rem; }
+  .card button { font-size: .75rem; padding: .1rem .4rem; }
+  .card.flash { outline: 2px solid var(--accent); }
+  form.add { display: flex; gap: .3rem; margin-top: .5rem; }
+  form.add input { flex: 1; min-width: 0; }
+  input, button { font: inherit; padding: .3rem .5rem; }
+  #login { margin: 15vh auto; display: flex; flex-direction: column; gap: .6rem; width: 260px; }
+  .error { color: #ef4444; font-size: .85rem; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<form id="login">
+  <h2>realtime board</h2>
+  <input name="user" placeholder="your name" required autofocus>
+  <input name="board" placeholder="board" value="demo" required>
+  <button>Open board</button>
+</form>
+
+<template id="app">
+  <header><strong id="title"></strong><div class="who" id="who"></div><span class="status" id="status"></span></header>
+  <div class="error" id="error" style="padding: 0 1rem"></div>
+  <main id="lanes"></main>
+</template>
+
+<script type="module">
+import { connect } from '/realtime.js'
+
+const LANES = ['todo', 'doing', 'done']
+const $ = (s) => document.querySelector(s)
+let db, me, flash = new Set()
+
+$('#login').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const form = new FormData(e.target)
+  me = form.get('user').trim()
+  const res = await fetch('/api/login', { method: 'POST', body: JSON.stringify({ user: me, board: form.get('board').trim() }) })
+  const { token } = await res.json()
+  e.target.remove()
+  document.body.append($('#app').content.cloneNode(true))
+  $('#title').textContent = 'board: ' + form.get('board')
+
+  // the cache: snapshot first, then whole transactions; render on each one
+  db = await connect({
+    url: '/realtime',
+    callUrl: '/call',
+    token,
+    tables: ['cards', 'presence'],
+    onUpdate: (table, old, row) => { if (table === 'cards' && row.updated_by !== me) flash.add(row.id) },
+    onInsert: (table, row) => { if (table === 'cards' && row.updated_by !== me) flash.add(row.id) },
+    onTx: (cursor, cache) => { db = cache; render() },
+    onStatus: (s) => { $('#status').textContent = s },
+  })
+  render()
+})
+
+// every reducer call resolves once our own cache has the change
+async function call(reducer, args) {
+  $('#error').textContent = ''
+  try { await db.call(reducer, args) } catch (err) { $('#error').textContent = err.message }
+}
+
+function render() {
+  $('#who').replaceChildren(...db.rows('presence').map((p) => el('span', p.user + (p.user === me ? ' (you)' : ''))))
+  const cards = db.rows('cards')
+  $('#lanes').replaceChildren(...LANES.map((lane, i) => {
+    const box = el('section', null, 'lane')
+    box.append(el('h2', lane))
+    for (const c of cards.filter((c) => c.lane === lane).sort((a, b) => a.pos - b.pos)) {
+      const card = el('div', null, 'card' + (flash.has(c.id) ? ' flash' : ''))
+      card.append(el('div', c.title), el('div', `#${c.id} · by ${c.updated_by}`, 'meta'))
+      const actions = el('div', null, 'actions')
+      if (i > 0) actions.append(button('←', () => call('move_card', { id: c.id, lane: LANES[i - 1], pos: 999 })))
+      if (c.pos > 1) actions.append(button('↑', () => call('move_card', { id: c.id, lane, pos: c.pos - 1 })))
+      actions.append(button('✎', () => {
+        const title = prompt('Title', c.title)
+        if (title) call('rename_card', { id: c.id, title })
+      }))
+      actions.append(button('✕', () => call('delete_card', { id: c.id })))
+      if (i < LANES.length - 1) actions.append(button('→', () => call('move_card', { id: c.id, lane: LANES[i + 1], pos: 999 })))
+      card.append(actions)
+      box.append(card)
+    }
+    const form = el('form', null, 'add')
+    const input = el('input')
+    input.placeholder = 'New card'
+    form.append(input, el('button', 'Add'))
+    form.onsubmit = (e) => { e.preventDefault(); call('add_card', { title: input.value, lane }); input.value = '' }
+    box.append(form)
+    return box
+  }))
+  setTimeout(() => { if (flash.size) { flash.clear(); render() } }, 800)
+}
+
+function el(tag, text, cls) {
+  const n = document.createElement(tag)
+  if (text != null) n.textContent = text
+  if (cls) n.className = cls
+  return n
+}
+
+function button(label, onclick) {
+  const b = el('button', label)
+  b.type = 'button'
+  b.onclick = onclick
+  return b
+}
+</script>
+</body>
+</html>
