@@ -3,6 +3,7 @@ module ella.to/sqlite
 go 1.26.0
 
 require (
+	ella.to/sse v0.2.6
 	github.com/stretchr/testify v1.12.1
 	zombiezen.com/go/sqlite v1.4.2
 )
