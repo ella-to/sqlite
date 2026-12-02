@@ -182,7 +182,11 @@ func WithFile(path string) OptionFunc {
 			return err
 		}
 
-		return WithStringConn("file:"+path+"?cache=shared")(ctx, db)
+		// NOTE: no cache=shared here. A shared cache puts every connection of
+		// the process behind one pager with table-level locks, so a reader
+		// waits for an open write transaction and WAL's concurrent readers
+		// are lost, see TestWALReaderRunsDuringWrite
+		return WithStringConn("file:"+path)(ctx, db)
 	}
 }
 
