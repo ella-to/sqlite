@@ -12,6 +12,7 @@ A walk through the examples, from the smallest setup to full applications. Every
 | 4 | [Chat](#4-chat-browser-app) | `go run ./examples/chat` | browser app, `Exists` membership, snapshot + cursor |
 | 5 | [Sync](#5-offline-sync) | `go run ./examples/sync` | offline devices, resume, reset |
 | 6 | [Job queue](#6-job-queue-in-process) | `go run ./examples/jobqueue` | in-process subscribers, filters as queues |
+| 7 | [Board](#7-board-spacetimedb-style) | `go run ./examples/board` | reducers, client caches, atomic transactions, presence |
 | | [Cheat sheet](#cheat-sheet) | | rules, query syntax, events, clients |
 
 ---
@@ -551,6 +552,184 @@ Which worker takes which job varies from run to run.
 
 ---
 
+## 7. Board (SpacetimeDB-style)
+
+[`examples/board`](examples/board) is a collaborative kanban board. Run `go run ./examples/board`, then open <http://localhost:8080> in two windows with the same board name. Clients never write tables: every change is a **reducer** call, and every browser keeps a **cache** that receives whole transactions.
+
+### Server: tables, policies, presence
+
+```go
+engine.Track(ctx, "cards")
+engine.Track(ctx, "presence")
+
+sameBoard := realtime.Eq("board", realtime.Claim("board")) // the board comes from the JWT
+engine.AddPolicy("cards", realtime.Policy{Name: "board members", Roles: []string{"member"}, Rule: sameBoard})
+engine.AddPolicy("presence", realtime.Policy{Name: "board members", Roles: []string{"member"}, Rule: sameBoard})
+
+// lifecycle hooks run as transactions when a stream opens and closes
+engine.OnClientConnected(func(rc *realtime.ReducerContext) error {
+    return rc.Exec(`INSERT OR REPLACE INTO presence (board, user, since) VALUES (?, ?, ?)`,
+        board(rc), rc.Sender.ID, rc.Timestamp.UnixMilli())
+})
+engine.OnClientDisconnected(func(rc *realtime.ReducerContext) error {
+    return rc.Exec(`DELETE FROM presence WHERE board = ? AND user = ?`, board(rc), rc.Sender.ID)
+})
+
+mux.Handle("GET /realtime.js", realtime.ClientScript())      // the browser client
+mux.Handle("GET /realtime", engine.Handler(auth))            // streams
+mux.Handle("POST /call/{reducer}", engine.CallHandler(auth)) // reducers
+```
+
+### Server: reducers
+
+A reducer is a typed Go function. It runs in one transaction, `rc.Sender` is the caller, `Reject` rolls back and sends its message to the client (400), and any other error becomes a 500 without details:
+
+```go
+realtime.Reducer(engine, "add_card", func(rc *realtime.ReducerContext, in struct {
+    Title string `json:"title"`
+    Lane  string `json:"lane"`
+}) error {
+    title := strings.TrimSpace(in.Title)
+    if title == "" || len(title) > 200 {
+        return realtime.Reject("a card needs a title of at most 200 characters")
+    }
+    if !lanes[in.Lane] {
+        return realtime.Reject("unknown lane %q", in.Lane)
+    }
+    return rc.Exec(`INSERT INTO cards (board, title, lane, pos, updated_by)
+        VALUES (?1, ?2, ?3, (SELECT coalesce(max(pos), 0) + 1 FROM cards WHERE board = ?1 AND lane = ?3), ?4)`,
+        board(rc), title, in.Lane, rc.Sender.ID)
+}, realtime.AllowRoles("member"))
+```
+
+Moving a card renumbers two lanes: several rows change in one transaction, and every client applies them together:
+
+```go
+realtime.Reducer(engine, "move_card", func(rc *realtime.ReducerContext, in struct {
+    ID   int64  `json:"id"`
+    Lane string `json:"lane"`
+    Pos  int64  `json:"pos"`
+}) error {
+    var from string
+    var fromPos int64
+    if err := rc.QueryRow(`SELECT lane, pos FROM cards WHERE id = ? AND board = ?`,
+        []any{in.ID, board(rc)}, &from, &fromPos); err != nil {
+        return realtime.Reject("no card %d on this board", in.ID)
+    }
+    // ... compute pos ...
+    if err := rc.Exec(`UPDATE cards SET pos = pos - 1 WHERE board = ? AND lane = ? AND pos > ?`, board(rc), from, fromPos); err != nil {
+        return err
+    }
+    if err := rc.Exec(`UPDATE cards SET pos = pos + 1 WHERE board = ? AND lane = ? AND pos >= ? AND id != ?`, board(rc), in.Lane, pos, in.ID); err != nil {
+        return err
+    }
+    return rc.Exec(`UPDATE cards SET lane = ?, pos = ?, updated_by = ? WHERE id = ?`, in.Lane, pos, rc.Sender.ID, in.ID)
+}, realtime.AllowRoles("member"))
+```
+
+### Browser
+
+```js
+import { connect } from '/realtime.js'
+
+const db = await connect({
+  url: '/realtime',
+  callUrl: '/call',
+  token,
+  tables: ['cards', 'presence'],
+  // callbacks get the instance last: they first run during connect()
+  onTx: (cursor, db) => render(db),
+  onStatus: (s) => { statusEl.textContent = s }, // connecting, live, reconnecting
+})
+
+db.rows('cards')    // the cache, ordered by primary key
+db.rows('presence') // who is on this board right now
+
+// resolves once *our* cache contains the change: no flicker, no refetch
+try {
+  await db.call('move_card', { id: c.id, lane: 'done', pos: 1 })
+} catch (err) {
+  errorEl.textContent = err.message // e.g. 'unknown lane "blocked"' (err.status 400)
+}
+```
+
+### What happens on the wire
+
+```
+event: snapshot
+data: {"seq":0,"table":"cards","key":["id"],"rows":[{"id":1,"board":"demo","title":"design","lane":"todo","pos":1,...}]}
+
+event: snapshot
+data: {"seq":1,"table":"presence","key":["board","user"],"rows":[{"board":"demo","user":"alice","since":...}]}
+
+id: 4
+event: ready
+data: {"start":4,"snapshot":true}                  <- replace the cache, cursor 4
+
+event: change
+data: {"id":5,"table":"cards","type":"UPDATE",...,"tx":5}   <- no id: transaction continues
+
+id: 6
+event: change
+data: {"id":6,"table":"cards","type":"UPDATE",...,"tx":5}   <- id: apply 5 and 6 together
+```
+
+Calling a reducer:
+
+```sh
+curl -s -XPOST -H "Authorization: Bearer $TOKEN" localhost:8080/call/add_card -d '{"title":"ship","lane":"todo"}'
+{"tx":7,"id":7}
+curl -s -XPOST -H "Authorization: Bearer $TOKEN" localhost:8080/call/add_card -d '{"title":"","lane":"todo"}'
+{"error":"a card needs a title of at most 200 characters"}
+```
+
+### The same from Go
+
+```go
+cache, err := client.Open(ctx, "http://localhost:8080/realtime", client.NewQuery().Table("cards").Table("presence"),
+    client.WithToken(token),
+    client.WithCallURL("http://localhost:8080/call"),
+    client.OnUpdate(func(table string, old, new json.RawMessage) { log.Printf("%s: %s -> %s", table, old, new) }),
+    client.OnTx(func(c *client.Cache, cursor int64) { redraw(c) }),
+)
+defer cache.Close()
+
+cards, _ := client.Rows[Card](cache, "cards")
+if _, err := cache.Call(ctx, "add_card", map[string]string{"title": "ship", "lane": "todo"}); err != nil {
+    if ce, ok := errors.AsType[*client.CallError](err); ok {
+        log.Println(ce.Status, ce.Message)
+    }
+}
+row, ok := cache.Get("cards", 7) // by primary key, immediately after Call
+```
+
+### In process (tests, workers)
+
+```go
+res, err := engine.Call(ctx, principal, "add_card", json.RawMessage(`{"title":"x","lane":"todo"}`))
+
+sub, _ := engine.Subscribe(ctx, principal, realtime.Request{
+    Snapshot: true,
+    Tables:   []realtime.TableRequest{{Table: "cards"}},
+})
+for _, t := range sub.Snapshot().Tables { /* t.Key, t.Rows */ }
+for u, err := range sub.Updates(ctx) { // one TxUpdate per transaction
+    if err != nil {
+        break
+    }
+    fmt.Println(u.Tx, u.ID, len(u.Events))
+}
+```
+
+What this example demonstrates:
+
+- `render()` never runs on a half-moved card. A move changes up to three rows across two lanes, and the cache applies them in one step.
+- `await db.call()` returns after the caller's own cache has the change, so the UI never shows stale data after an action.
+- When a browser tab closes, the disconnect hook removes its presence row and everyone else's presence list updates.
+- Two boards share the tables and the endpoints, but a client only ever receives its own board's rows.
+
+---
+
 ## Cheat sheet
 
 ### Engine
@@ -601,15 +780,35 @@ realtime.Func(func(p *realtime.Principal, row realtime.Row) bool {
          &messages.kind=in.(text,image)
          &messages.deleted_at=is.null          is.null is.notnull is.true is.false
          &since=1234                           replay after change 1234
+         &snapshot=1                           cache mode: every visible row first
          &access_token=<jwt>                   or Authorization: Bearer
+```
+
+### Reducers
+
+```go
+realtime.Reducer(engine, "name", func(rc *realtime.ReducerContext, in Args) error {
+    rc.Sender         // *Principal of the caller
+    rc.Timestamp      // same for the whole call
+    rc.Exec(sql, args...)
+    rc.QueryRow(sql, []any{args...}, &dest1, &dest2)
+    return realtime.Reject("shown to the client") // 400 + rollback
+}, realtime.AllowRoles("member"))                 // or "*"
+
+engine.Call(ctx, principal, "name", json.RawMessage(`{...}`)) // -> TxResult{Tx, ID}
+engine.WriteTx(ctx, fn)                                         // Write that reports TxResult
+engine.OnClientConnected(fn) / engine.OnClientDisconnected(fn)
+mux.Handle("POST /call/{reducer}", engine.CallHandler(auth))
 ```
 
 ### Events
 
 ```
-event: ready       data: {"start":N}
-id: N
-event: change      data: {"id":N,"table":"t","type":"INSERT|UPDATE|DELETE","record":{},"old_record":{},"ts":ms}
+event: snapshot    data: {"seq":N,"table":"t","key":["id"],"rows":[...]}   (cache mode)
+id: C              (only after a snapshot)
+event: ready       data: {"start":N,"snapshot":bool}
+id: N              (only on the last change of a transaction)
+event: change      data: {"id":N,"table":"t","type":"INSERT|UPDATE|DELETE","record":{},"old_record":{},"ts":ms,"tx":T}
 id: N
 event: checkpoint  data: {"id":N}
 event: reset       data: {"since":S,"pruned_upto":P,"head":H}     (stream ends)
