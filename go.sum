@@ -1,3 +1,5 @@
+ella.to/sse v0.2.6 h1:ROo801jGgAV7nEaV9okZenYoMphmas+XUUN9jz+FTeM=
+ella.to/sse v0.2.6/go.mod h1:CTAt4Hz0p+YlN3SVvn9MwNeNqxgKO+ytHHhaTT1zi7A=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
