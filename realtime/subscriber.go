@@ -19,6 +19,10 @@ type Request struct {
 	// Changes after it are replayed from the log before live delivery
 	// starts. A negative value means "live changes only".
 	Since int64
+	// Snapshot loads every currently visible row of the requested tables
+	// (Subscriber.Snapshot) from one consistent read, then streams changes
+	// from that point: the basis of a client side cache. Since is ignored.
+	Snapshot bool
 }
 
 // TableRequest subscribes to one table.
@@ -52,7 +56,7 @@ type Subscriber struct {
 	tables    map[string]*tableSub
 	names     []string
 
-	ch        chan *Event
+	ch        chan *TxUpdate
 	done      chan struct{}
 	closeOnce sync.Once
 	err       error
@@ -60,13 +64,17 @@ type Subscriber struct {
 	// owned by the hub, guarded by hub.mu
 	dead       bool
 	lastQueued int64
+	acc        []*Event // visible events of the transaction being dispatched
 
 	// owned by the consuming goroutine
 	start      int64 // last change id not delivered live
 	cursor     int64 // last event id handed out
 	replaying  bool
 	replayNext int64
-	page       []*Event
+	page       []*TxUpdate
+	flat       []*Event // rest of the update being handed out by Next
+	flatEnd    int64    // its id: the cursor once flat is drained
+	snapshot   *Snapshot
 }
 
 // Subscribe registers a subscription for principal. It fails with
@@ -90,14 +98,21 @@ func (e *Engine) Subscribe(ctx context.Context, p *Principal, req Request) (*Sub
 		e:         e,
 		principal: p,
 		tables:    make(map[string]*tableSub, len(req.Tables)),
-		ch:        make(chan *Event, e.opts.bufferSize),
+		ch:        make(chan *TxUpdate, e.opts.bufferSize),
 		done:      make(chan struct{}),
 	}
 	if err := e.compile(s, req); err != nil {
 		return nil, err
 	}
 
-	if req.Since >= 0 {
+	if req.Snapshot {
+		snap, err := e.loadSnapshot(ctx, s)
+		if err != nil {
+			return nil, err
+		}
+		s.snapshot = snap
+		req.Since = snap.Cursor
+	} else if req.Since >= 0 {
 		var head, pruned int64
 		err := e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
 			if head, err = readHead(ctx, conn); err != nil {
@@ -341,29 +356,33 @@ func (s *Subscriber) fail(err error) {
 	})
 }
 
-// Next blocks until the next event, replaying missed changes first when the
-// subscription was created with a Since cursor. Next is not safe for
-// concurrent use.
-func (s *Subscriber) Next(ctx context.Context) (*Event, error) {
+// Snapshot returns the rows loaded for a Request with Snapshot set, or nil.
+func (s *Subscriber) Snapshot() *Snapshot { return s.snapshot }
+
+// NextTx blocks until the next transaction update, replaying missed
+// changes first when the subscription was created with a Since cursor.
+// Updates without events are checkpoints. Use either NextTx or Next on a
+// subscriber, not both; neither is safe for concurrent use.
+func (s *Subscriber) NextTx(ctx context.Context) (*TxUpdate, error) {
 	for {
 		if s.replaying {
-			ev, err := s.nextReplay(ctx)
+			u, err := s.nextReplay(ctx)
 			if err != nil {
 				return nil, err
 			}
-			if ev != nil {
-				s.cursor = ev.ID
-				return ev, nil
+			if u != nil {
+				s.cursor = u.ID
+				return u, nil
 			}
 			continue
 		}
 		select {
-		case ev := <-s.ch:
-			if ev.ID <= s.cursor {
+		case u := <-s.ch:
+			if u.ID <= s.cursor {
 				continue
 			}
-			s.cursor = ev.ID
-			return ev, nil
+			s.cursor = u.ID
+			return u, nil
 		case <-s.done:
 			return nil, s.err
 		case <-ctx.Done():
@@ -372,45 +391,71 @@ func (s *Subscriber) Next(ctx context.Context) (*Event, error) {
 	}
 }
 
-// tryNext returns an already available event without blocking, or nil.
-func (s *Subscriber) tryNext() *Event {
+// tryNextTx returns an already available update without blocking, or nil.
+func (s *Subscriber) tryNextTx() *TxUpdate {
 	for {
 		if s.replaying {
 			if len(s.page) == 0 {
 				return nil
 			}
-			ev := s.page[0]
+			u := s.page[0]
 			s.page = s.page[1:]
-			s.cursor = ev.ID
-			return ev
+			s.cursor = u.ID
+			return u
 		}
 		select {
-		case ev := <-s.ch:
-			if ev.ID <= s.cursor {
+		case u := <-s.ch:
+			if u.ID <= s.cursor {
 				continue
 			}
-			s.cursor = ev.ID
-			return ev
+			s.cursor = u.ID
+			return u
 		default:
 			return nil
 		}
 	}
 }
 
-// NextBatch blocks for one event, then appends every event that is already
-// available, up to max. Use it to write a burst with a single flush.
-func (s *Subscriber) NextBatch(ctx context.Context, buf []*Event, max int) ([]*Event, error) {
-	ev, err := s.Next(ctx)
+// Next returns the next event, one change at a time: the events of a
+// transaction update are handed out in order, a checkpoint is returned as
+// an event for which IsCheckpoint is true. Cursor only advances once every
+// event of a transaction has been returned.
+func (s *Subscriber) Next(ctx context.Context) (*Event, error) {
+	if len(s.flat) == 0 {
+		cursor := s.cursor
+		u, err := s.NextTx(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if u.IsCheckpoint() {
+			return &Event{ID: u.ID}, nil
+		}
+		s.flat, s.flatEnd = u.Events, u.ID
+		s.cursor = cursor // restored below once the whole update is out
+	}
+	ev := s.flat[0]
+	s.flat = s.flat[1:]
+	if len(s.flat) == 0 {
+		s.flat = nil
+		s.cursor = s.flatEnd
+	}
+	return ev, nil
+}
+
+// NextBatch blocks for one update, then appends every update that is
+// already available, up to max. Use it to write a burst with one flush.
+func (s *Subscriber) NextBatch(ctx context.Context, buf []*TxUpdate, max int) ([]*TxUpdate, error) {
+	u, err := s.NextTx(ctx)
 	if err != nil {
 		return buf, err
 	}
-	buf = append(buf, ev)
+	buf = append(buf, u)
 	for len(buf) < max {
-		ev := s.tryNext()
-		if ev == nil {
+		u := s.tryNextTx()
+		if u == nil {
 			break
 		}
-		buf = append(buf, ev)
+		buf = append(buf, u)
 	}
 	return buf, nil
 }
@@ -432,16 +477,32 @@ func (s *Subscriber) Events(ctx context.Context) iter.Seq2[*Event, error] {
 	}
 }
 
+// Updates iterates over transaction updates, like Events does for events.
+func (s *Subscriber) Updates(ctx context.Context) iter.Seq2[*TxUpdate, error] {
+	return func(yield func(*TxUpdate, error) bool) {
+		for {
+			u, err := s.NextTx(ctx)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			if !yield(u, nil) {
+				return
+			}
+		}
+	}
+}
+
 const replayPageSize = 256
 
-// nextReplay returns the next replayed event. It returns (nil, nil) when a
+// nextReplay returns the next replayed update. It returns (nil, nil) when a
 // page held nothing visible; replaying turns false once the log has been
 // read up to start.
-func (s *Subscriber) nextReplay(ctx context.Context) (*Event, error) {
+func (s *Subscriber) nextReplay(ctx context.Context) (*TxUpdate, error) {
 	if len(s.page) > 0 {
-		ev := s.page[0]
+		u := s.page[0]
 		s.page = s.page[1:]
-		return ev, nil
+		return u, nil
 	}
 	select {
 	case <-s.done:
@@ -460,7 +521,7 @@ func (s *Subscriber) nextReplay(ctx context.Context) (*Event, error) {
 
 	var changes []*Change
 	err := s.e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		changes, err = readChanges(ctx, conn, s.replayNext, s.start, s.names, replayPageSize)
+		changes, err = readWholeTx(ctx, conn, s.replayNext, s.start, s.names, replayPageSize)
 		return err
 	})
 	if err != nil {
@@ -476,16 +537,30 @@ func (s *Subscriber) nextReplay(ctx context.Context) (*Event, error) {
 	ec.roles = s.roles
 	defer ec.release()
 	sendOld := s.e.opts.sendOldRecord
-	for _, c := range changes {
-		ts := s.tables[c.Table]
-		ev, err := ts.match(ec, s.principal, c, sendOld)
-		if err != nil {
-			s.e.log.Warn("realtime: access check failed, event withheld",
-				"table", c.Table, "change", c.ID, "principal", s.principal.ID, "error", err)
-			continue
+	for start := 0; start < len(changes); {
+		end := start + 1
+		if tx := changes[start].Tx; tx != 0 {
+			for end < len(changes) && changes[end].Tx == tx {
+				end++
+			}
 		}
-		if ev != nil {
-			s.page = append(s.page, ev)
+		group := changes[start:end]
+		start = end
+		var events []*Event
+		for _, c := range group {
+			ev, err := s.tables[c.Table].match(ec, s.principal, c, sendOld)
+			if err != nil {
+				s.e.log.Warn("realtime: access check failed, event withheld",
+					"table", c.Table, "change", c.ID, "principal", s.principal.ID, "error", err)
+				continue
+			}
+			if ev != nil {
+				events = append(events, ev)
+			}
+		}
+		if len(events) > 0 {
+			last := group[len(group)-1]
+			s.page = append(s.page, &TxUpdate{Tx: last.Tx, ID: last.ID, Events: events})
 		}
 	}
 	return nil, nil

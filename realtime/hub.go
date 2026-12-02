@@ -27,6 +27,13 @@ type hub struct {
 	subs      map[*Subscriber]struct{}
 	ec        *evalCtx
 	lastSweep time.Time
+	touched   []*Subscriber // scratch: subscribers with events in the current transaction
+
+	// wantCP maps a principal id to a change id that principal's
+	// subscribers must be told about promptly: the caller of a reducer
+	// waits for its cursor to pass the transaction it made, even when the
+	// transaction changed nothing it can see.
+	wantCP map[string]int64
 }
 
 type entry struct {
@@ -41,6 +48,7 @@ func newHub(e *Engine, head int64) *hub {
 		byTable: map[string][]entry{},
 		subs:    map[*Subscriber]struct{}{},
 		ec:      newEvalCtx(e.ctx, e.db),
+		wantCP:  map[string]int64{},
 	}
 	h.lastID.Store(head)
 	return h
@@ -99,32 +107,56 @@ func (h *hub) step() (more bool, err error) {
 		if head > after {
 			h.lastID.Store(head)
 		}
+		clear(h.wantCP)
 		return false, nil
 	}
 
 	var changes []*Change
 	err = h.e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
-		changes, err = readChanges(ctx, conn, after, 0, nil, h.e.opts.batchSize)
+		changes, err = readWholeTx(ctx, conn, after, 0, nil, h.e.opts.batchSize)
 		return err
 	})
-	if err != nil || len(changes) == 0 {
+	if err != nil {
 		return false, err
 	}
-
-	h.dispatchLocked(changes)
-	h.lastID.Store(changes[len(changes)-1].ID)
+	if len(changes) > 0 {
+		h.dispatchLocked(changes)
+		h.lastID.Store(changes[len(changes)-1].ID)
+	}
+	h.checkpointWaitersLocked()
 	h.sweepLocked()
-	return len(changes) == h.e.opts.batchSize, nil
+	return len(changes) >= h.e.opts.batchSize, nil
 }
 
+// dispatchLocked delivers changes transaction by transaction: each
+// subscriber receives one TxUpdate per transaction it can see something
+// of, so it never observes half of a transaction.
 func (h *hub) dispatchLocked(changes []*Change) {
 	var dead []*Subscriber
 	defer h.ec.release()
-	sendOld := h.e.opts.sendOldRecord
 
-	for _, c := range changes {
-		entries := h.byTable[c.Table]
-		for _, en := range entries {
+	for start := 0; start < len(changes); {
+		end := start + 1
+		if tx := changes[start].Tx; tx != 0 {
+			for end < len(changes) && changes[end].Tx == tx {
+				end++
+			}
+		}
+		dead = h.dispatchTxLocked(changes[start:end], dead)
+		start = end
+	}
+
+	for _, s := range dead {
+		h.removeLocked(s)
+		s.fail(ErrSlowConsumer)
+	}
+}
+
+func (h *hub) dispatchTxLocked(group []*Change, dead []*Subscriber) []*Subscriber {
+	sendOld := h.e.opts.sendOldRecord
+	touched := h.touched[:0]
+	for _, c := range group {
+		for _, en := range h.byTable[c.Table] {
 			s := en.sub
 			if s.dead {
 				continue
@@ -139,19 +171,83 @@ func (h *hub) dispatchLocked(changes []*Change) {
 			if ev == nil {
 				continue
 			}
-			select {
-			case s.ch <- ev:
-				s.lastQueued = c.ID
-			default:
-				s.dead = true
-				dead = append(dead, s)
+			if len(s.acc) == 0 {
+				touched = append(touched, s)
 			}
+			s.acc = append(s.acc, ev)
 		}
 	}
 
-	for _, s := range dead {
-		h.removeLocked(s)
-		s.fail(ErrSlowConsumer)
+	last := group[len(group)-1]
+	for _, s := range touched {
+		if s.dead {
+			s.acc = s.acc[:0]
+			continue
+		}
+		var u *TxUpdate
+		if len(s.acc) == 1 && s.acc[0].ID == last.ID {
+			// the common one-change transaction: identical views share the
+			// update and its encoded frame
+			ev := s.acc[0]
+			if ev.single == nil {
+				ev.single = &TxUpdate{Tx: last.Tx, ID: last.ID, Events: []*Event{ev}}
+			}
+			u = ev.single
+			s.acc = s.acc[:0]
+		} else {
+			u = &TxUpdate{Tx: last.Tx, ID: last.ID, Events: s.acc}
+			s.acc = nil // the update owns the slice now
+		}
+		select {
+		case s.ch <- u:
+			s.lastQueued = last.ID
+		default:
+			s.dead = true
+			dead = append(dead, s)
+		}
+	}
+	clear(touched)
+	h.touched = touched[:0]
+	return dead
+}
+
+// requestCheckpoint asks for a prompt checkpoint to principal's
+// subscribers once the dispatcher has passed change id.
+func (h *hub) requestCheckpoint(principal string, id int64) {
+	if principal == "" || id <= 0 {
+		return
+	}
+	h.mu.Lock()
+	if id > h.wantCP[principal] {
+		h.wantCP[principal] = id
+	}
+	h.mu.Unlock()
+}
+
+func (h *hub) checkpointWaitersLocked() {
+	if len(h.wantCP) == 0 {
+		return
+	}
+	head := h.lastID.Load()
+	var cp *TxUpdate
+	for s := range h.subs {
+		want, ok := h.wantCP[s.principal.ID]
+		if !ok || head < want || s.lastQueued >= head {
+			continue
+		}
+		if cp == nil {
+			cp = newCheckpoint(head)
+		}
+		select {
+		case s.ch <- cp:
+			s.lastQueued = head
+		default:
+		}
+	}
+	for p, want := range h.wantCP {
+		if head >= want {
+			delete(h.wantCP, p)
+		}
 	}
 }
 
@@ -164,7 +260,7 @@ func (h *hub) sweepLocked() {
 	}
 	h.lastSweep = time.Now()
 	head := h.lastID.Load()
-	var cp *Event
+	var cp *TxUpdate
 	for s := range h.subs {
 		if s.lastQueued >= head {
 			continue

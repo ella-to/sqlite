@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS _realtime_changes (
 	op  INTEGER NOT NULL,
 	old TEXT,
 	new TEXT,
-	ts  INTEGER NOT NULL
+	ts  INTEGER NOT NULL,
+	tx  INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS _realtime_state (
 	key   TEXT PRIMARY KEY,
@@ -28,10 +29,16 @@ CREATE TABLE IF NOT EXISTS _realtime_state (
 ) WITHOUT ROWID;
 `
 
+// migrateSQL upgrades change logs created before transaction ids existed.
+const migrateSQL = `ALTER TABLE _realtime_changes ADD COLUMN tx INTEGER NOT NULL DEFAULT 0`
+
 const (
 	sqlHead       = `SELECT coalesce(max(id), 0) FROM _realtime_changes`
 	sqlPrunedUpTo = `SELECT value FROM _realtime_state WHERE key = 'pruned_upto'`
-	sqlReadBatch  = `SELECT id, tbl, op, old, new, ts FROM _realtime_changes WHERE id > ? ORDER BY id LIMIT ?`
+	sqlReadBatch  = `SELECT id, tbl, op, old, new, ts, tx FROM _realtime_changes WHERE id > ? ORDER BY id LIMIT ?`
+	// sqlReadTxRest completes a transaction cut by a batch limit. Changes of
+	// one transaction have consecutive ids (SQLite has a single writer).
+	sqlReadTxRest = `SELECT id, tbl, op, old, new, ts, tx FROM _realtime_changes WHERE id > ? AND tx = ? ORDER BY id`
 )
 
 // maxJSONPairs bounds the key/value pairs per json_object/json_insert call,
@@ -46,6 +53,13 @@ type tableInfo struct {
 	pk       []string
 	pkSet    colset
 	ops      Op
+
+	// imageSQL builds the JSON image of a row of the table aliased "t",
+	// exactly like the capture triggers do (used by snapshots).
+	imageSQL string
+	// affinity maps each tracked column to its SQLite type affinity, which
+	// decides whether a filter can be pushed down into SQL.
+	affinity map[string]string
 }
 
 func (t *tableInfo) hasColumn(c string) bool {
@@ -141,6 +155,15 @@ func (e *Engine) Track(ctx context.Context, table string, opts ...TrackOption) e
 		info, err = meta.tracked(cfg)
 		if err != nil {
 			return err
+		}
+		info.imageSQL = rowImageSQL(meta, info, "t")
+		info.affinity = make(map[string]string, len(info.columns))
+		for _, c := range info.columns {
+			if cm, ok := meta.column(c); ok {
+				info.affinity[c] = affinityOf(cm.declType)
+			} else {
+				info.affinity[c] = "INTEGER" // the rowid pseudo column
+			}
 		}
 		return conn.ExecScript(dropTriggersSQL(table) + createTriggersSQL(meta, info, cfg))
 	})
@@ -467,14 +490,49 @@ func readChanges(ctx context.Context, conn *sqlite.Conn, after, upTo int64, tabl
 		args = append(args, limit)
 		// the statement text only depends on len(tables), so the
 		// per-connection statement cache stays small
-		stmt, err = conn.Prepare(ctx, `SELECT id, tbl, op, old, new, ts FROM _realtime_changes WHERE id > ? AND id <= ? AND tbl IN (`+
+		stmt, err = conn.Prepare(ctx, `SELECT id, tbl, op, old, new, ts, tx FROM _realtime_changes WHERE id > ? AND id <= ? AND tbl IN (`+
 			sqlite.Placeholders(len(tables))+`) ORDER BY id LIMIT ?`, args...)
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	var changes []*Change
+	return scanChanges(stmt, nil)
+}
+
+// readWholeTx is readChanges that never cuts a transaction in two: when the
+// limit ends inside one, the rest of it is read too. Delivering a
+// transaction in one piece is what keeps client caches consistent.
+func readWholeTx(ctx context.Context, conn *sqlite.Conn, after, upTo int64, tables []string, limit int) ([]*Change, error) {
+	changes, err := readChanges(ctx, conn, after, upTo, tables, limit)
+	if err != nil || len(changes) < limit {
+		return changes, err
+	}
+	last := changes[len(changes)-1]
+	if last.Tx == 0 {
+		return changes, nil
+	}
+	stmt, err := conn.Prepare(ctx, sqlReadTxRest, last.ID, last.Tx)
+	if err != nil {
+		return nil, err
+	}
+	rest, err := scanChanges(stmt, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range rest {
+		if upTo > 0 && c.ID > upTo {
+			break
+		}
+		if len(tables) > 0 && !slices.Contains(tables, c.Table) {
+			continue
+		}
+		changes = append(changes, c)
+	}
+	return changes, nil
+}
+
+func scanChanges(stmt *sqlite.Stmt, changes []*Change) ([]*Change, error) {
 	for {
 		ok, err := stmt.Step()
 		if err != nil {
@@ -482,13 +540,14 @@ func readChanges(ctx context.Context, conn *sqlite.Conn, after, upTo int64, tabl
 			return nil, err
 		}
 		if !ok {
-			break
+			return changes, nil
 		}
 		c := &Change{
 			ID:    stmt.ColumnInt64(0),
 			Table: stmt.ColumnText(1),
 			Op:    Op(stmt.ColumnInt64(2)),
 			TS:    stmt.ColumnInt64(5),
+			Tx:    stmt.ColumnInt64(6),
 		}
 		if n := stmt.ColumnLen(3); n > 0 {
 			c.Old = make([]byte, n)
@@ -500,5 +559,32 @@ func readChanges(ctx context.Context, conn *sqlite.Conn, after, upTo int64, tabl
 		}
 		changes = append(changes, c)
 	}
-	return changes, nil
+}
+
+// affinityOf returns the SQLite type affinity of a declared column type,
+// following https://sqlite.org/datatype3.html#determination_of_column_affinity
+func affinityOf(declType string) string {
+	t := strings.ToUpper(declType)
+	switch {
+	case strings.Contains(t, "INT"):
+		return "INTEGER"
+	case strings.Contains(t, "CHAR"), strings.Contains(t, "CLOB"), strings.Contains(t, "TEXT"):
+		return "TEXT"
+	case t == "", strings.Contains(t, "BLOB"):
+		return "BLOB"
+	case strings.Contains(t, "REAL"), strings.Contains(t, "FLOA"), strings.Contains(t, "DOUB"):
+		return "REAL"
+	}
+	return "NUMERIC"
+}
+
+// migrate upgrades a change log created by an older version.
+func migrate(ctx context.Context, db *sqlite.Database) error {
+	return db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
+		n, err := readInt(ctx, conn, `SELECT count(*) FROM pragma_table_info('_realtime_changes') WHERE name = 'tx'`)
+		if err != nil || n > 0 {
+			return err
+		}
+		return conn.ExecScript(migrateSQL)
+	})
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"strconv"
+	"sync"
 	"time"
 
 	"ella.to/sse"
@@ -17,6 +18,10 @@ type Change struct {
 	Old   json.RawMessage // row before the change, nil for INSERT
 	New   json.RawMessage // row after the change, nil for DELETE
 	TS    int64           // commit time, unix milliseconds
+	// Tx identifies the Engine.Write transaction that made the change (the
+	// id of its first change); all its changes share it. 0 for writes made
+	// outside Engine.Write, whose boundaries are unknown.
+	Tx int64
 
 	oldRow, newRow Row
 	oldErr, newErr error
@@ -75,11 +80,18 @@ type Event struct {
 	Record    json.RawMessage
 	OldRecord json.RawMessage
 	TS        int64 // unix milliseconds
+	Tx        int64 // transaction id, see Change.Tx
 
 	// Data is the JSON payload sent to clients.
 	Data []byte
 
-	frame []byte
+	frame     []byte // SSE frame carrying id: ID (ends a transaction)
+	noIDOnce  sync.Once
+	noIDFrame []byte // SSE frame without id (inside a transaction)
+
+	// single is the shared TxUpdate of a transaction made of this event
+	// alone, set by the hub so identical views share one update.
+	single *TxUpdate
 }
 
 // IsCheckpoint reports whether the event only advances the cursor: it
@@ -90,8 +102,70 @@ func (ev *Event) IsCheckpoint() bool { return ev.Op == 0 }
 // Time returns the commit time of the change.
 func (ev *Event) Time() time.Time { return time.UnixMilli(ev.TS) }
 
-// Frame returns the encoded SSE frame of the event.
+// Frame returns the encoded SSE frame of the event, carrying the event id.
 func (ev *Event) Frame() []byte { return ev.frame }
+
+// frameWithoutID returns the frame used for every change of a transaction
+// but the last: without an SSE id the client's Last-Event-ID keeps pointing
+// at the previous transaction boundary until the whole transaction is in.
+func (ev *Event) frameWithoutID() []byte {
+	ev.noIDOnce.Do(func() {
+		f, err := sse.AppendMessage(make([]byte, 0, len(ev.Data)+32), nil, EventChange, ev.Data)
+		if err != nil {
+			panic(err) // constant event name: cannot happen
+		}
+		ev.noIDFrame = f
+	})
+	return ev.noIDFrame
+}
+
+// TxUpdate is everything one committed transaction changed that a
+// subscriber may see, delivered as a unit. An update without events is a
+// checkpoint: it only advances the cursor.
+type TxUpdate struct {
+	Tx int64
+	// ID is the id of the transaction's last change (visible or not): the
+	// resume cursor once the update has been applied.
+	ID     int64
+	Events []*Event
+
+	frame []byte // shared encoding, set for checkpoints
+}
+
+// IsCheckpoint reports whether the update carries no change.
+func (u *TxUpdate) IsCheckpoint() bool { return len(u.Events) == 0 }
+
+// AppendFrames appends the SSE frames of the update to dst. Only the last
+// frame carries an id, so a client knows the transaction is complete (and
+// applies it atomically) when it sees one.
+func (u *TxUpdate) AppendFrames(dst []byte) []byte {
+	if len(u.Events) == 0 {
+		if u.frame == nil {
+			u.frame = mustFrame(u.ID, EventCheckpoint, checkpointData(u.ID))
+		}
+		return append(dst, u.frame...)
+	}
+	last := len(u.Events) - 1
+	for _, ev := range u.Events[:last] {
+		dst = append(dst, ev.frameWithoutID()...)
+	}
+	ev := u.Events[last]
+	if ev.ID == u.ID {
+		return append(dst, ev.frame...)
+	}
+	// later changes of the transaction are hidden from this subscriber:
+	// the closing frame must still point at the end of the transaction
+	var idBuf [20]byte
+	f, err := sse.AppendMessage(dst, strconv.AppendInt(idBuf[:0], u.ID, 10), EventChange, ev.Data)
+	if err != nil {
+		panic(err)
+	}
+	return f
+}
+
+func checkpointData(id int64) []byte {
+	return append(strconv.AppendInt([]byte(`{"id":`), id, 10), '}')
+}
 
 // SSE event names.
 const (
@@ -99,6 +173,7 @@ const (
 	EventCheckpoint = "checkpoint"
 	EventReady      = "ready"
 	EventReset      = "reset"
+	EventSnapshot   = "snapshot"
 )
 
 // event returns the (cached) event for the given view of the change, or nil
@@ -118,7 +193,7 @@ func (c *Change) event(t *tableInfo, op Op, newCols, oldCols colset, sendOld boo
 }
 
 func (c *Change) buildEvent(t *tableInfo, op Op, newCols, oldCols colset, sendOld bool) (*Event, error) {
-	ev := &Event{ID: c.ID, Table: c.Table, Op: op, TS: c.TS}
+	ev := &Event{ID: c.ID, Table: c.Table, Op: op, TS: c.TS, Tx: c.Tx}
 	var err error
 	if op != OpDelete {
 		if ev.Record, err = c.project(t, false, newCols); err != nil {
@@ -203,17 +278,15 @@ func (ev *Event) encode() {
 	}
 	d = append(d, `,"ts":`...)
 	d = strconv.AppendInt(d, ev.TS, 10)
+	d = append(d, `,"tx":`...)
+	d = strconv.AppendInt(d, ev.Tx, 10)
 	d = append(d, '}')
 	ev.Data = d
 	ev.frame = mustFrame(ev.ID, EventChange, d)
 }
 
-func newCheckpoint(id int64) *Event {
-	ev := &Event{ID: id}
-	ev.Data = strconv.AppendInt([]byte(`{"id":`), id, 10)
-	ev.Data = append(ev.Data, '}')
-	ev.frame = mustFrame(id, EventCheckpoint, ev.Data)
-	return ev
+func newCheckpoint(id int64) *TxUpdate {
+	return &TxUpdate{ID: id, frame: mustFrame(id, EventCheckpoint, checkpointData(id))}
 }
 
 func mustFrame(id int64, event string, data []byte) []byte {

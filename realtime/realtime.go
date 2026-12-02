@@ -151,6 +151,10 @@ type Engine struct {
 	tables   map[string]*tableInfo
 	policies map[string][]*Policy
 	roles    map[string][]string // role -> inherited roles
+	reducers map[string]*reducer
+
+	onClientConnected    func(rc *ReducerContext) error
+	onClientDisconnected func(rc *ReducerContext) error
 
 	hub *hub
 
@@ -168,6 +172,7 @@ type options struct {
 	checkpointInterval time.Duration
 	sendOldRecord      bool
 	maxSubscribers     int
+	snapshotLimit      int
 	retention          Retention
 	logger             *slog.Logger
 }
@@ -279,6 +284,7 @@ func New(ctx context.Context, db *sqlite.Database, opts ...Option) (*Engine, err
 		bufferSize:         1024,
 		checkpointInterval: 5 * time.Second,
 		sendOldRecord:      true,
+		snapshotLimit:      100_000,
 	}
 	for _, opt := range opts {
 		if err := opt(&o); err != nil {
@@ -292,6 +298,9 @@ func New(ctx context.Context, db *sqlite.Database, opts ...Option) (*Engine, err
 	if err := sqlite.RunScript(ctx, db, schemaSQL); err != nil {
 		return nil, fmt.Errorf("realtime: create schema: %w", err)
 	}
+	if err := migrate(ctx, db); err != nil {
+		return nil, fmt.Errorf("realtime: migrate schema: %w", err)
+	}
 
 	runCtx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
@@ -301,6 +310,7 @@ func New(ctx context.Context, db *sqlite.Database, opts ...Option) (*Engine, err
 		tables:   map[string]*tableInfo{},
 		policies: map[string][]*Policy{},
 		roles:    map[string][]string{},
+		reducers: map[string]*reducer{},
 		ctx:      runCtx,
 		cancel:   cancel,
 		closed:   make(chan struct{}),
@@ -325,13 +335,69 @@ func (e *Engine) DB() *sqlite.Database { return e.db }
 
 // Write runs fn in a write transaction (sqlite.Database.Write) and, once it
 // has committed, wakes the dispatcher so subscribers see the change without
-// waiting for the next poll.
+// waiting for the next poll. Every change fn makes is delivered to
+// subscribers as one transaction update.
 func (e *Engine) Write(ctx context.Context, fn func(ctx context.Context, conn *sqlite.Conn) error) error {
-	if err := e.db.Write(ctx, fn); err != nil {
-		return err
+	_, err := e.WriteTx(ctx, fn)
+	return err
+}
+
+// TxResult identifies a committed transaction.
+type TxResult struct {
+	// Tx is the transaction id carried by its changes: the id of its first
+	// change, or 0 if it changed no tracked table.
+	Tx int64 `json:"tx"`
+	// ID is the change log head after the commit. A client whose cursor
+	// has reached ID sees the effects of the transaction.
+	ID int64 `json:"id"`
+}
+
+// WriteTx is Write that also reports the transaction it committed.
+func (e *Engine) WriteTx(ctx context.Context, fn func(ctx context.Context, conn *sqlite.Conn) error) (TxResult, error) {
+	var res TxResult
+	err := e.db.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
+		before, err := readHead(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if err := fn(ctx, conn); err != nil {
+			return err
+		}
+		// The changes this transaction captured are exactly the ids after
+		// before (SQLite has one writer). Stamp them with the id of the
+		// first one, unique since ids are never reused. Those rows live in
+		// pages the transaction already wrote, so unlike a marker table
+		// this costs no extra page write per commit.
+		if err := execOne(ctx, conn, `UPDATE _realtime_changes SET tx = ? WHERE id > ?`, before+1, before); err != nil {
+			return err
+		}
+		n, err := readInt(ctx, conn, `SELECT changes()`)
+		if err != nil {
+			return err
+		}
+		res.ID = before + n
+		if n > 0 {
+			res.Tx = before + 1
+		}
+		return nil
+	})
+	if err != nil {
+		return TxResult{}, err
 	}
 	e.Notify()
-	return nil
+	return res, nil
+}
+
+func execOne(ctx context.Context, conn *sqlite.Conn, query string, args ...any) error {
+	stmt, err := conn.Prepare(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	_, err = stmt.Step()
+	if err != nil {
+		_ = stmt.Reset()
+	}
+	return err
 }
 
 // Notify wakes the dispatcher. Call it after committing writes made without
@@ -347,14 +413,19 @@ func (e *Engine) Head() int64 { return e.hub.lastID.Load() }
 // the snapshot is delivered exactly once, none is lost or applied twice.
 func (e *Engine) Snapshot(ctx context.Context, fn func(ctx context.Context, conn *sqlite.Conn) error) (cursor int64, err error) {
 	err = e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
+		if fn != nil {
+			if err := fn(ctx, conn); err != nil {
+				return err
+			}
+		}
+		// The head is read last, on purpose. In WAL mode the transaction
+		// is one snapshot and the order does not matter. In shared cache
+		// mode reads hold table locks: tables read by fn cannot change
+		// before this transaction ends, so a head read afterwards is still
+		// exact, while reading the log first could deadlock with a writer
+		// that has locked a table fn needs and waits for the log.
 		cursor, err = readHead(ctx, conn)
-		if err != nil {
-			return err
-		}
-		if fn == nil {
-			return nil
-		}
-		return fn(ctx, conn)
+		return err
 	})
 	return cursor, err
 }

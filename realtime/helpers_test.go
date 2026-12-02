@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/url"
 	"path/filepath"
 	"testing"
 	"time"
@@ -142,3 +143,5 @@ func decode(t testing.TB, raw json.RawMessage) map[string]any {
 }
 
 var admin = &Principal{ID: "root", Roles: []string{"admin"}}
+
+func parseRaw(raw string) (url.Values, error) { return url.ParseQuery(raw) }

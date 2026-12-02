@@ -2,6 +2,7 @@ package realtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -23,6 +24,8 @@ import (
 //	messages.status=in.(open,closed)   in-list
 //	messages.deleted_at=is.null        is.null / is.notnull / is.true / is.false
 //	since=1234                         resume after change 1234
+//	snapshot=1                         cache mode: start with every visible
+//	                                   row (snapshot events), see Handler
 //
 // The Last-Event-ID header, sent by browsers when they reconnect, takes
 // precedence over since (see Handler). access_token is ignored here.
@@ -47,6 +50,14 @@ func ParseQuery(q url.Values) (Request, error) {
 	}
 	if len(req.Tables) == 0 {
 		return req, fmt.Errorf("%w: missing table parameter", ErrInvalid)
+	}
+
+	switch strings.ToLower(q.Get("snapshot")) {
+	case "", "0", "false":
+	case "1", "true":
+		req.Snapshot = true
+	default:
+		return req, fmt.Errorf("%w: snapshot must be 1 or 0", ErrInvalid)
 	}
 
 	if s := q.Get("since"); s != "" {
@@ -164,12 +175,23 @@ func WithOnConnect(fn func(r *http.Request, p *Principal, req *Request) error) H
 //
 // The stream carries these events:
 //
-//	ready       {"start":N}            subscription is live (no id)
-//	change      {"id","table","type","record","old_record","ts"}
+//	snapshot    {"seq","table","key","rows"}  cache mode only, before ready:
+//	            the visible rows, in chunks; seq 0 starts a new snapshot
+//	ready       {"start":N,"snapshot":bool}  subscription is live; in cache
+//	            mode it carries id: <snapshot cursor> and completes the
+//	            snapshot (replace the cache with it)
+//	change      {"id","table","type","record","old_record","ts","tx"}
+//	            the changes of one transaction come back to back and only
+//	            the last frame carries an SSE id: apply them together when
+//	            it arrives
 //	checkpoint  {"id":N}               advances Last-Event-ID only
 //	reset       {"since","pruned_upto","head"}
 //	            the resume cursor is too old: reload state (Snapshot) and
 //	            reconnect with the new cursor. The stream ends after it.
+//
+// In cache mode (snapshot=1) a client without a resume cursor first gets
+// the snapshot; one reconnecting with Last-Event-ID resumes instead, and if
+// its cursor has been pruned it gets a fresh snapshot rather than a reset.
 //
 // When the principal has an "exp" claim (JWT), the stream ends when it
 // expires; the client must reconnect with a fresh token.
@@ -216,6 +238,10 @@ func (e *Engine) serveSSE(w http.ResponseWriter, r *http.Request, auth Authentic
 		}
 		req.Since = since
 	}
+	cacheMode := req.Snapshot
+	if req.Since >= 0 {
+		req.Snapshot = false // resuming: the client already has its rows
+	}
 	if cfg.onConnect != nil {
 		if err := cfg.onConnect(r, principal, &req); err != nil {
 			writeError(w, err)
@@ -231,8 +257,33 @@ func (e *Engine) serveSSE(w http.ResponseWriter, r *http.Request, auth Authentic
 		ctx, cancel = context.WithDeadline(ctx, time.Unix(exp, 0))
 		defer cancel()
 	}
+
+	connected, disconnected := e.lifecycle()
+	if connected != nil {
+		if _, err := e.run(ctx, principal, connected); err != nil {
+			writeError(w, lifecycleErr(err))
+			return
+		}
+	}
+	if disconnected != nil {
+		defer func() {
+			// the request context is already cancelled here
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if _, err := e.run(dctx, principal, disconnected); err != nil {
+				e.log.Error("realtime: client disconnected hook failed", "principal", principal.ID, "error", err)
+			}
+		}()
+	}
+
 	sub, subErr := e.Subscribe(ctx, principal, req)
 	var gone *HistoryGoneError
+	if errors.As(subErr, &gone) && cacheMode {
+		// the cache is too old to catch up: send a fresh snapshot instead
+		req.Since, req.Snapshot = -1, true
+		gone = nil
+		sub, subErr = e.Subscribe(ctx, principal, req)
+	}
 	if subErr != nil && !errors.As(subErr, &gone) {
 		writeError(w, subErr)
 		return
@@ -261,11 +312,20 @@ func (e *Engine) serveSSE(w http.ResponseWriter, r *http.Request, auth Authentic
 	}
 	defer sub.Close()
 
-	if err := pusher.PushBytes(nil, EventReady, fmt.Appendf(nil, `{"start":%d}`, sub.Start())); err != nil {
+	if snap := sub.Snapshot(); snap != nil {
+		if err := writeSnapshot(pusher, snap); err != nil {
+			return
+		}
+		ready := fmt.Appendf(nil, `{"start":%d,"snapshot":true}`, sub.Start())
+		if err := pusher.PushBytes(strconv.AppendInt(nil, snap.Cursor, 10), EventReady, ready); err != nil {
+			return
+		}
+	} else if err := pusher.PushBytes(nil, EventReady, fmt.Appendf(nil, `{"start":%d,"snapshot":false}`, sub.Start())); err != nil {
 		return
 	}
 
-	batch := make([]*Event, 0, cfg.maxBatch)
+	batch := make([]*TxUpdate, 0, cfg.maxBatch)
+	var buf []byte
 	for {
 		batch, err = sub.NextBatch(ctx, batch[:0], cfg.maxBatch)
 		if err != nil {
@@ -273,15 +333,58 @@ func (e *Engine) serveSSE(w http.ResponseWriter, r *http.Request, auth Authentic
 			// client reconnects with Last-Event-ID and resumes from the log
 			return
 		}
-		for _, ev := range batch {
-			if err := pusher.WriteEncoded(ev.Frame()); err != nil {
-				return
-			}
+		buf = buf[:0]
+		for _, u := range batch {
+			buf = u.AppendFrames(buf)
+		}
+		if err := pusher.WriteEncoded(buf); err != nil {
+			return
 		}
 		if err := pusher.Flush(); err != nil {
 			return
 		}
+		if cap(buf) > 1<<20 {
+			buf = nil // do not pin a burst's buffer forever
+		}
 	}
+}
+
+// snapshotChunk bounds the rows per snapshot frame, keeping frames well
+// below client message size limits.
+const snapshotChunk = 500
+
+func writeSnapshot(pusher *sse.HttpPusher, snap *Snapshot) error {
+	seq := 0
+	for _, t := range snap.Tables {
+		key, _ := json.Marshal(t.Key)
+		for start := 0; start == 0 || start < len(t.Rows); start += snapshotChunk {
+			rows := t.Rows[start:min(start+snapshotChunk, len(t.Rows))]
+			d := fmt.Appendf(nil, `{"seq":%d,"table":`, seq)
+			d = appendJSONString(d, t.Table)
+			d = append(d, `,"key":`...)
+			d = append(d, key...)
+			d = append(d, `,"rows":[`...)
+			for i, r := range rows {
+				if i > 0 {
+					d = append(d, ',')
+				}
+				d = append(d, r...)
+			}
+			d = append(d, "]}"...)
+			if err := pusher.WriteBytes(nil, EventSnapshot, d); err != nil {
+				return err
+			}
+			seq++
+		}
+	}
+	return pusher.Flush()
+}
+
+func lifecycleErr(err error) error {
+	if errors.Is(err, ErrRejected) {
+		return fmt.Errorf("%w: %v", ErrForbidden, err)
+	}
+	return err
 }
 
 // StatusCode maps an error of this package to an HTTP status code.
@@ -295,6 +398,8 @@ func StatusCode(err error) int {
 		return http.StatusNotFound
 	case errors.Is(err, ErrInvalid):
 		return http.StatusBadRequest
+	case errors.Is(err, ErrSnapshotTooLarge):
+		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, ErrHistoryGone):
 		return http.StatusGone
 	case errors.Is(err, ErrClosed), errors.Is(err, ErrTooManySubscribers):

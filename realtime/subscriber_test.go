@@ -298,11 +298,23 @@ func TestNextBatchAndEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(50 * time.Millisecond) // let the dispatcher queue all five
+	err = e.Write(t.Context(), func(ctx context.Context, conn *sqlite.Conn) error {
+		return conn.ExecScript(`INSERT INTO t (owner) VALUES ('f');`)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond) // let the dispatcher queue both
+	// one update per transaction: five inserts, then one
 	batch, err := s.NextBatch(t.Context(), nil, 3)
-	if err != nil || len(batch) != 3 {
+	if err != nil || len(batch) != 2 || len(batch[0].Events) != 5 || len(batch[1].Events) != 1 {
 		t.Fatalf("batch = %d, %v", len(batch), err)
 	}
+	if batch[0].ID != 5 || batch[0].Tx == 0 || batch[0].Tx == batch[1].Tx {
+		t.Fatalf("update ids: %+v %+v", batch[0], batch[1])
+	}
+	mustExec(t, e, `INSERT INTO t (owner) VALUES ('g')`)
+	mustExec(t, e, `INSERT INTO t (owner) VALUES ('h')`)
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -317,7 +329,7 @@ func TestNextBatchAndEvents(t *testing.T) {
 			break
 		}
 	}
-	if fmt.Sprint(ids) != "[4 5]" {
+	if fmt.Sprint(ids) != "[7 8]" {
 		t.Fatalf("ids = %v", ids)
 	}
 }
