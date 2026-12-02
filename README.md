@@ -293,6 +293,19 @@ sqlite.ErrUnknownType // unsupported Go type for parameter binding
 sqlite.ErrIntegerOverflow // unsigned value does not fit in a signed 64-bit INTEGER
 ```
 
+## Realtime
+
+The [`realtime`](realtime) package streams INSERT/UPDATE/DELETE changes of tracked tables to devices over Server-Sent Events, similar to Supabase Realtime. It includes role-based access, row and column level security, and resumable streams.
+
+```go
+engine, _ := realtime.New(ctx, db)
+engine.Track(ctx, "messages")
+engine.AddPolicy("messages", realtime.Policy{Roles: []string{"user"}, Rule: realtime.Owner("user_id")})
+http.Handle("/realtime", engine.Handler(&realtime.JWT{Secret: secret}))
+```
+
+See [`realtime/README.md`](realtime/README.md) and the code-first [`realtime/guide.md`](realtime/guide.md).
+
 ## License
 
 MIT — see [LICENSE.md](LICENSE.md) for details.
