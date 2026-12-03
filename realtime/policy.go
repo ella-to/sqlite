@@ -3,6 +3,7 @@ package realtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -493,36 +494,31 @@ func sqlArg(v any) any {
 }
 
 // evalCtx carries what rules need while evaluating one batch: the
-// subscriber's expanded roles, a memo for SQL rules and a lazily acquired
-// database connection.
+// subscriber's expanded roles, a memo for SQL rules and the connection SQL
+// rules run on.
+//
+// The connection is always one the caller already holds, inside the read
+// transaction the evaluated rows came from. An evalCtx never takes a pooled
+// connection: holding one connection while waiting for another deadlocks as
+// soon as the pool is exhausted by callers doing the same.
 type evalCtx struct {
 	ctx   context.Context
-	db    *sqlite.Database
 	c     *sqlite.Conn
 	memo  map[string]bool
 	roles map[string]struct{}
 }
 
-func newEvalCtx(ctx context.Context, db *sqlite.Database) *evalCtx {
-	return &evalCtx{ctx: ctx, db: db, memo: map[string]bool{}}
+func newEvalCtx(ctx context.Context, conn *sqlite.Conn) *evalCtx {
+	return &evalCtx{ctx: ctx, c: conn, memo: map[string]bool{}}
 }
 
 func (ec *evalCtx) conn() (*sqlite.Conn, error) {
 	if ec.c == nil {
-		c, err := ec.db.Conn(ec.ctx)
-		if err != nil {
-			return nil, err
-		}
-		ec.c = c
+		return nil, errors.New("realtime: SQL rule evaluated without a connection")
 	}
 	return ec.c, nil
 }
 
-// release returns the connection and forgets memoised results.
-func (ec *evalCtx) release() {
-	if ec.c != nil {
-		ec.c.Done()
-		ec.c = nil
-	}
-	clear(ec.memo)
-}
+// reset forgets memoised results, which are only valid within the read
+// transaction they were computed in.
+func (ec *evalCtx) reset() { clear(ec.memo) }

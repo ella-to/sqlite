@@ -321,7 +321,15 @@ func New(ctx context.Context, db *sqlite.Database, opts ...Option) (*Engine, err
 		cancel()
 		return nil, err
 	}
-	e.hub = newHub(e, head)
+	// the dispatcher runs for the life of the engine: it gets a connection
+	// of its own instead of competing for the pool with request handlers,
+	// so a busy pool never stalls the delivery of events
+	conn, err := db.OpenConn(runCtx)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("realtime: open dispatcher connection: %w", err)
+	}
+	e.hub = newHub(e, head, conn)
 
 	e.wg.Go(e.hub.run)
 	if o.retention.enabled() {

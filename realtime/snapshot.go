@@ -48,11 +48,12 @@ func (e *Engine) loadSnapshot(ctx context.Context, s *Subscriber) (*Snapshot, er
 	limit := e.opts.snapshotLimit
 	total := 0
 
-	ec := newEvalCtx(ctx, e.db)
-	ec.roles = s.roles
-	defer ec.release()
-
 	err := e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
+		// SQL rules run on this connection, in this read transaction: a
+		// second pooled connection would deadlock once the pool is full of
+		// snapshots waiting for one, and would see a different snapshot
+		ec := newEvalCtx(ctx, conn)
+		ec.roles = s.roles
 		for _, name := range s.names {
 			ts := s.tables[name]
 			query, args := ts.snapshotSQL(s.principal, s.roles)

@@ -185,11 +185,10 @@ func expectedRows(t *testing.T, e *Engine, p *Principal, req Request) []string {
 		t.Fatal(err)
 	}
 	ts := s.tables["items"]
-	ec := newEvalCtx(t.Context(), e.db)
-	ec.roles = s.roles
-	defer ec.release()
 	var out []string
 	err := e.db.Read(t.Context(), func(ctx context.Context, conn *sqlite.Conn) error {
+		ec := newEvalCtx(ctx, conn)
+		ec.roles = s.roles
 		stmt, err := conn.PrepareTransient(ctx, "SELECT "+ts.info.imageSQL+" FROM items AS t")
 		if err != nil {
 			return err

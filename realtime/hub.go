@@ -1,7 +1,6 @@
 package realtime
 
 import (
-	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -16,6 +15,10 @@ import (
 type hub struct {
 	e    *Engine
 	wake chan struct{}
+
+	// conn is the dispatcher's own connection, owned by run: changes are
+	// read and SQL policy rules evaluated on it, never on a pooled one
+	conn *sqlite.Conn
 
 	// lastID is the newest change dispatched. It is only advanced while mu
 	// is held, so a subscriber registering under mu knows exactly which
@@ -41,13 +44,14 @@ type entry struct {
 	ts  *tableSub
 }
 
-func newHub(e *Engine, head int64) *hub {
+func newHub(e *Engine, head int64, conn *sqlite.Conn) *hub {
 	h := &hub{
 		e:       e,
 		wake:    make(chan struct{}, 1),
+		conn:    conn,
 		byTable: map[string][]entry{},
 		subs:    map[*Subscriber]struct{}{},
-		ec:      newEvalCtx(e.ctx, e.db),
+		ec:      newEvalCtx(e.ctx, conn),
 		wantCP:  map[string]int64{},
 	}
 	h.lastID.Store(head)
@@ -62,6 +66,7 @@ func (h *hub) notify() {
 }
 
 func (h *hub) run() {
+	defer h.conn.Close()
 	var tick <-chan time.Time
 	if d := h.e.opts.pollInterval; d > 0 {
 		t := time.NewTicker(d)
@@ -100,7 +105,11 @@ func (h *hub) step() (more bool, err error) {
 	after := h.lastID.Load()
 	if len(h.subs) == 0 {
 		// nobody listens: skip reading and decoding the changes entirely
-		head, err := h.e.head(ctx)
+		var head int64
+		err := h.read(func(conn *sqlite.Conn) (err error) {
+			head, err = readHead(ctx, conn)
+			return err
+		})
 		if err != nil {
 			return false, err
 		}
@@ -111,21 +120,33 @@ func (h *hub) step() (more bool, err error) {
 		return false, nil
 	}
 
-	var changes []*Change
-	err = h.e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) error {
-		changes, err = readWholeTx(ctx, conn, after, 0, nil, h.e.opts.batchSize)
-		return err
+	// changes are read and checked against the policies in one read
+	// transaction on the dispatcher's own connection
+	var n int
+	err = h.read(func(conn *sqlite.Conn) error {
+		changes, err := readWholeTx(ctx, conn, after, 0, nil, h.e.opts.batchSize)
+		if err != nil {
+			return err
+		}
+		n = len(changes)
+		if n > 0 {
+			h.dispatchLocked(changes)
+			h.lastID.Store(changes[n-1].ID)
+		}
+		return nil
 	})
 	if err != nil {
 		return false, err
 	}
-	if len(changes) > 0 {
-		h.dispatchLocked(changes)
-		h.lastID.Store(changes[len(changes)-1].ID)
-	}
 	h.checkpointWaitersLocked()
 	h.sweepLocked()
-	return len(changes) >= h.e.opts.batchSize, nil
+	return n >= h.e.opts.batchSize, nil
+}
+
+// read runs fn in a read transaction on the dispatcher's connection.
+func (h *hub) read(fn func(conn *sqlite.Conn) error) (err error) {
+	defer h.conn.Save()(&err)
+	return fn(h.conn)
 }
 
 // dispatchLocked delivers changes transaction by transaction: each
@@ -133,7 +154,7 @@ func (h *hub) step() (more bool, err error) {
 // of, so it never observes half of a transaction.
 func (h *hub) dispatchLocked(changes []*Change) {
 	var dead []*Subscriber
-	defer h.ec.release()
+	defer h.ec.reset()
 
 	for start := 0; start < len(changes); {
 		end := start + 1

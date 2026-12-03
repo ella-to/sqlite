@@ -519,23 +519,38 @@ func (s *Subscriber) nextReplay(ctx context.Context) (*TxUpdate, error) {
 		return nil, nil
 	}
 
-	var changes []*Change
+	// read a page and check it against the policies on one connection, in
+	// one read transaction, so a replay never holds a pooled connection
+	// while waiting for another
+	var page []*TxUpdate
+	var last int64
 	err := s.e.db.Read(ctx, func(ctx context.Context, conn *sqlite.Conn) (err error) {
-		changes, err = readWholeTx(ctx, conn, s.replayNext, s.start, s.names, replayPageSize)
-		return err
+		changes, err := readWholeTx(ctx, conn, s.replayNext, s.start, s.names, replayPageSize)
+		if err != nil || len(changes) == 0 {
+			return err
+		}
+		last = changes[len(changes)-1].ID
+		ec := newEvalCtx(ctx, conn)
+		ec.roles = s.roles
+		page = s.matchPage(ec, changes)
+		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	if len(changes) == 0 {
+	if last == 0 {
 		s.replayNext = s.start
 		return nil, nil
 	}
-	s.replayNext = changes[len(changes)-1].ID
+	s.replayNext = last
+	s.page = append(s.page, page...)
+	return nil, nil
+}
 
-	ec := newEvalCtx(ctx, s.e.db)
-	ec.roles = s.roles
-	defer ec.release()
+// matchPage turns replayed changes into the updates this subscriber may
+// see, one per transaction with visible events.
+func (s *Subscriber) matchPage(ec *evalCtx, changes []*Change) []*TxUpdate {
+	var page []*TxUpdate
 	sendOld := s.e.opts.sendOldRecord
 	for start := 0; start < len(changes); {
 		end := start + 1
@@ -560,8 +575,8 @@ func (s *Subscriber) nextReplay(ctx context.Context) (*TxUpdate, error) {
 		}
 		if len(events) > 0 {
 			last := group[len(group)-1]
-			s.page = append(s.page, &TxUpdate{Tx: last.Tx, ID: last.ID, Events: events})
+			page = append(page, &TxUpdate{Tx: last.Tx, ID: last.ID, Events: events})
 		}
 	}
-	return nil, nil
+	return page
 }
