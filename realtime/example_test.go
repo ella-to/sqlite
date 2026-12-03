@@ -25,6 +25,21 @@ func openDB() (*sqlite.Database, func()) {
 	return db, func() { db.Close(); os.RemoveAll(dir) }
 }
 
+// nextChange returns the next event that carries a change. Next also
+// returns checkpoints, events that only move the cursor; a consumer that
+// renders rows skips them.
+func nextChange(ctx context.Context, s *realtime.Subscriber) *realtime.Event {
+	for {
+		ev, err := s.Next(ctx)
+		if err != nil {
+			return &realtime.Event{}
+		}
+		if !ev.IsCheckpoint() {
+			return ev
+		}
+	}
+}
+
 func exec(e *realtime.Engine, sql string, args ...any) {
 	err := e.Write(context.Background(), func(ctx context.Context, conn *sqlite.Conn) error {
 		stmt, err := conn.Prepare(ctx, sql, args...)
@@ -64,7 +79,7 @@ func Example() {
 	exec(engine, `DELETE FROM todos WHERE id = 1`)
 
 	for range 3 {
-		ev, _ := sub.Next(ctx)
+		ev := nextChange(ctx, sub)
 		fmt.Printf("%d %s record=%s old=%s\n", ev.ID, ev.Op, string(ev.Record), string(ev.OldRecord))
 	}
 	// Output:
@@ -113,13 +128,13 @@ func ExampleEngine_AddPolicy() {
 	exec(engine, `INSERT INTO tickets VALUES (1, 'bob', 'refund', 'angry customer')`)
 	exec(engine, `INSERT INTO tickets VALUES (2, 'alice', 'login', 'vip')`)
 
-	ev, _ := alice.Next(ctx)
+	ev := nextChange(ctx, alice)
 	fmt.Println("alice:  ", string(ev.Record))
 	for range 2 {
-		ev, _ := support.Next(ctx)
+		ev := nextChange(ctx, support)
 		fmt.Println("support:", string(ev.Record))
 	}
-	ev, _ = root.Next(ctx)
+	ev = nextChange(ctx, root)
 	fmt.Println("admin:  ", string(ev.Record))
 
 	// a role without any policy cannot subscribe at all
@@ -161,7 +176,7 @@ func ExampleExists() {
 	exec(engine, `INSERT INTO messages (room_id, body) VALUES (2, 'bob only')`)
 	exec(engine, `INSERT INTO messages (room_id, body) VALUES (1, 'hello alice')`)
 
-	ev, _ := sub.Next(ctx)
+	ev := nextChange(ctx, sub)
 	fmt.Println(string(ev.Record))
 	// Output:
 	// {"id":2,"room_id":1,"body":"hello alice"}
@@ -202,7 +217,7 @@ func ExampleEngine_Snapshot() {
 		Since:  cursor,
 	})
 	defer sub.Close()
-	ev, _ := sub.Next(ctx)
+	ev := nextChange(ctx, sub)
 	fmt.Println("then:", ev.Op, string(ev.Record))
 	// Output:
 	// snapshot: [a b] cursor: 2
