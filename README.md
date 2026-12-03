@@ -19,7 +19,7 @@
 ## Installation
 
 ```bash
-go get ella.to/sqlite@v0.2.15
+go get ella.to/sqlite@v0.2.18
 ```
 
 ## Opening a Database
