@@ -50,7 +50,6 @@
 <script>
 let token = null, me = null, role = null;
 let rooms = [], current = null;
-let roomStream = null, memberStream = null;
 
 const $ = (sel) => document.querySelector(sel);
 
@@ -106,25 +105,63 @@ function renderRooms() {
   }
 }
 
-// Membership changes arrive live: our own rows only (policy "own memberships").
+// One stream per tab carries both tables. Browsers allow only 6 HTTP/1.1
+// connections per host, shared by every tab, and an SSE stream holds one for
+// as long as it is open: with a stream per table, three tabs used all six and
+// every other request, sending a message included, waited forever. (Over
+// HTTP/2 streams share one connection and the limit does not apply.)
+let stream = null;
+
 function watchMemberships() {
-  memberStream?.close();
-  memberStream = new EventSource(`/realtime?table=room_members&access_token=${encodeURIComponent(token)}`);
-  memberStream.addEventListener('change', (e) => {
+  connect(null, null);
+}
+
+// connect opens the tab's stream: our own memberships (policy "own
+// memberships") and, when a room is open, its messages from cursor on.
+function connect(roomID, cursor) {
+  stream?.close();
+  let url = `/realtime?table=room_members&access_token=${encodeURIComponent(token)}`;
+  if (roomID !== null) {
+    // since= makes the server replay anything committed after the history
+    // snapshot, for both tables; on reconnect the browser sends
+    // Last-Event-ID and resumes automatically
+    url += `&table=messages&messages.room_id=eq.${roomID}&since=${cursor}`;
+  }
+  const es = new EventSource(url);
+  stream = es;
+  es.addEventListener('ready', () => status('live'));
+  es.addEventListener('change', (e) => {
     const ev = JSON.parse(e.data);
-    const row = ev.record ?? ev.old_record;
-    const room = rooms.find((r) => r.id === row.room_id);
-    if (!room || row.user_id !== me) return;
-    room.member = ev.type !== 'DELETE';
-    renderRooms();
-    if (room.id === current) openRoom(room.id); // re-check access
+    if (ev.table === 'room_members') onMembership(ev);
+    else if (ev.table === 'messages') onMessage(ev);
   });
+  // the cursor is too old (history pruned): reload the snapshot
+  es.addEventListener('reset', () => { es.close(); if (roomID !== null) openRoom(roomID); });
+  es.onerror = () => status(es.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting…');
+}
+
+function onMembership(ev) {
+  const row = ev.record ?? ev.old_record;
+  const room = rooms.find((r) => r.id === row.room_id);
+  if (!room || row.user_id !== me) return;
+  room.member = ev.type !== 'DELETE';
+  renderRooms();
+  if (room.id === current) openRoom(room.id); // re-check access
+}
+
+function onMessage(ev) {
+  const list = $('#messages');
+  if (ev.type === 'INSERT') {
+    list.append(renderMessage(ev.record));
+    list.scrollTop = list.scrollHeight;
+  } else if (ev.type === 'DELETE') {
+    document.getElementById('m' + ev.old_record.id)?.remove();
+  }
 }
 
 async function openRoom(id) {
   current = id;
   renderRooms();
-  roomStream?.close();
   const list = $('#messages');
   const input = $('#send input'), button = $('#send button');
   let snapshot;
@@ -135,36 +172,14 @@ async function openRoom(id) {
     list.replaceChildren(note('Join this room to read it.'));
     input.disabled = button.disabled = true;
     status('not a member');
+    connect(null, null); // keep watching memberships
     return;
   }
   list.replaceChildren(...snapshot.messages.map(renderMessage));
   list.scrollTop = list.scrollHeight;
   const member = rooms.find((r) => r.id === id)?.member;
   input.disabled = button.disabled = !member;
-  subscribe(id, snapshot.cursor);
-}
-
-function subscribe(roomID, cursor) {
-  // EventSource cannot send headers: the token goes in the query string.
-  // since= makes the server replay anything committed after the snapshot;
-  // on reconnect the browser sends Last-Event-ID and resumes automatically.
-  const url = `/realtime?table=messages&messages.room_id=eq.${roomID}&since=${cursor}&access_token=${encodeURIComponent(token)}`;
-  const es = new EventSource(url);
-  roomStream = es;
-  es.addEventListener('ready', () => status('live'));
-  es.addEventListener('change', (e) => {
-    const ev = JSON.parse(e.data);
-    const list = $('#messages');
-    if (ev.type === 'INSERT') {
-      list.append(renderMessage(ev.record));
-      list.scrollTop = list.scrollHeight;
-    } else if (ev.type === 'DELETE') {
-      document.getElementById('m' + ev.old_record.id)?.remove();
-    }
-  });
-  // the cursor is too old (history pruned): reload the snapshot
-  es.addEventListener('reset', () => { es.close(); openRoom(roomID); });
-  es.onerror = () => status(es.readyState === EventSource.CLOSED ? 'disconnected' : 'reconnecting…');
+  connect(id, snapshot.cursor);
 }
 
 function renderMessage(m) {
