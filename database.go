@@ -57,8 +57,11 @@ type Database struct {
 	// writePool holds the single connection used by Write. SQLite allows one
 	// writer at a time; funnelling writes through one connection makes them
 	// queue in Go instead of failing with SQLITE_BUSY.
-	writePool     *sqlitex.Pool
-	size          int
+	writePool *sqlitex.Pool
+	size      int
+	// prepareConn applies the pragmas and WithConnPrepareFunc to a new
+	// connection, pooled or opened with OpenConn
+	prepareConn   func(*sqlite.Conn) error
 	prepareConnFn ConnPrepareFunc
 	fns           map[string]*FunctionImpl
 	synchronous   string
@@ -339,8 +342,35 @@ func New(ctx context.Context, opts ...OptionFunc) (*Database, error) {
 
 	db.pool = pool
 	db.writePool = writePool
+	db.prepareConn = prepareConn
 
 	return db, nil
+}
+
+// OpenConn opens a connection outside the pools, prepared like the pooled
+// ones, for a long-lived goroutine that would otherwise hold a pooled
+// connection for its whole life or take one on every iteration, competing
+// with request handlers. Its statements are interrupted once ctx is done,
+// as those of a pooled connection are by the context passed to Conn. The
+// caller owns it: call Close, not Done, when finished, and do not use it
+// from two goroutines at once. Use Save for a read transaction on it.
+func (db *Database) OpenConn(ctx context.Context) (*Conn, error) {
+	if db.closed.Load() {
+		return nil, errors.New("sqlite: database is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	raw, err := sqlite.OpenConn(db.stringConn)
+	if err != nil {
+		return nil, err
+	}
+	if err := db.prepareConn(raw); err != nil {
+		_ = raw.Close()
+		return nil, err
+	}
+	raw.SetInterrupt(ctx.Done())
+	return &Conn{conn: raw, owned: true}, nil
 }
 
 func RunScript(ctx context.Context, db *Database, sql string) error {

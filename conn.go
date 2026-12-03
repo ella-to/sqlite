@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -20,6 +21,9 @@ type Conn struct {
 	// pool the connection goes back to on Done; nil for connections that are
 	// not checked out of a pool (the WithConnPrepareFunc argument)
 	pool *sqlitex.Pool
+	// owned is set for connections opened with Database.OpenConn, which
+	// Close closes
+	owned bool
 }
 
 // Save opens a savepoint immediately and returns the function that releases
@@ -45,6 +49,23 @@ func (c *Conn) Save() func(*error) {
 //	defer end(&err)
 func (c *Conn) Immediate() (func(*error), error) {
 	return sqlitex.ImmediateTransaction(c.conn)
+}
+
+// Close closes a connection opened with Database.OpenConn. Pooled
+// connections go back with Done instead; Close refuses them. Calling Close
+// more than once is a no-op.
+func (c *Conn) Close() error {
+	if c == nil {
+		return nil
+	}
+	if c.pool != nil {
+		return errors.New("sqlite: Close on a pooled connection, use Done")
+	}
+	if !c.owned {
+		return nil
+	}
+	c.owned = false
+	return c.conn.Close()
 }
 
 // Done returns the connection back to the pool. Calling it more than once

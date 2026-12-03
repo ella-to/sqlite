@@ -87,6 +87,19 @@ conn, err := db.Conn(ctx)
 defer conn.Done() // always return to pool
 ```
 
+Pooled connections are for work that ends: a request, a job. A goroutine that runs for the life of the process should not hold one, or take one on every iteration, competing with request handlers; give it its own connection with `OpenConn`. It is prepared like the pooled ones and its statements are interrupted once `ctx` is done. Close it with `Close`, not `Done`, and use `Save` for a read transaction:
+
+```go
+conn, err := db.OpenConn(ctx)
+defer conn.Close()
+
+err = func() (err error) {
+    defer conn.Save()(&err) // one consistent snapshot
+    // read on conn
+    return nil
+}()
+```
+
 ### Prepare and Execute
 
 `Prepare` auto-binds parameters by position. It understands Go types and maps them to SQLite types:
