@@ -250,7 +250,7 @@ go test -run '^$' -fuzz FuzzParseQuery . # also FuzzVerifyJWT, FuzzCompare
 
 - Call `Track` on every start and again after changing a table's columns (it's idempotent). `AddPolicy` needs the table to be tracked first, and policies apply to subscriptions created afterwards.
 - BLOB values appear hex-encoded in records, because JSON can't hold raw bytes.
-- `sqlite.WithFile` opens with `cache=shared`, where connections lock whole tables instead of using WAL snapshots. Readers wait while a writer is active, and a read transaction that touches several tables can deadlock with a writer that locks them in the opposite order (SQLite then returns `database is deadlocked` to one of them). This package orders its own reads so it never causes that, but your queries can hit it. For full WAL concurrency use `sqlite.WithStringConn("file:app.db")`.
+- Don't open the database with `cache=shared` (`sqlite.WithFile` doesn't). A shared cache makes connections lock whole tables instead of using WAL snapshots: readers wait while a writer is active, and a read transaction that touches several tables can deadlock with a writer that locks them in the opposite order.
 - Run the server behind HTTP/2 when browsers open several streams. HTTP/1.1 allows only about 6 connections per origin, so prefer one stream with several `table=` parameters.
 - `http.Server.Shutdown` doesn't interrupt streaming handlers. Call `engine.Close()` from `RegisterOnShutdown`, as `examples/chat` does.
 - Tokens in `?access_token=` can end up in access logs. Use short-lived tokens.
