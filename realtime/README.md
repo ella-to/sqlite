@@ -1,7 +1,7 @@
 # realtime
 
 ```bash
-go get ella.to/sqlite@v0.2.18
+go get ella.to/sqlite@v0.2.19
 ```
 
 ```go
