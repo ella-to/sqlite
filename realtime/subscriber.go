@@ -532,8 +532,8 @@ func (s *Subscriber) nextReplay(ctx context.Context) (*TxUpdate, error) {
 		last = changes[len(changes)-1].ID
 		ec := newEvalCtx(ctx, conn)
 		ec.roles = s.roles
-		page = s.matchPage(ec, changes)
-		return nil
+		page, err = s.matchPage(ec, changes)
+		return err
 	})
 	if err != nil {
 		return nil, err
@@ -549,7 +549,7 @@ func (s *Subscriber) nextReplay(ctx context.Context) (*TxUpdate, error) {
 
 // matchPage turns replayed changes into the updates this subscriber may
 // see, one per transaction with visible events.
-func (s *Subscriber) matchPage(ec *evalCtx, changes []*Change) []*TxUpdate {
+func (s *Subscriber) matchPage(ec *evalCtx, changes []*Change) ([]*TxUpdate, error) {
 	var page []*TxUpdate
 	sendOld := s.e.opts.sendOldRecord
 	for start := 0; start < len(changes); {
@@ -575,8 +575,36 @@ func (s *Subscriber) matchPage(ec *evalCtx, changes []*Change) []*TxUpdate {
 		}
 		if len(events) > 0 {
 			last := group[len(group)-1]
-			page = append(page, &TxUpdate{Tx: last.Tx, ID: last.ID, Events: events})
+			end, err := txEnd(ec, last)
+			if err != nil {
+				return nil, err
+			}
+			page = append(page, &TxUpdate{Tx: last.Tx, ID: end, Events: events})
 		}
 	}
-	return page
+	return page, nil
+}
+
+// txEnd returns the id of the last change of c's transaction. A replay
+// reads only the subscribed tables, so the last change it saw may not be
+// the transaction's last one; live updates carry the true end, and every
+// subscription must agree on it (a multiplexed connection merges the parts
+// of one transaction by it). Changes of a transaction are consecutive, so
+// the end is just before the first later change of another transaction.
+func txEnd(ec *evalCtx, c *Change) (int64, error) {
+	if c.Tx == 0 {
+		return c.ID, nil
+	}
+	conn, err := ec.conn()
+	if err != nil {
+		return 0, err
+	}
+	next, err := readInt(ec.ctx, conn, `SELECT id FROM _realtime_changes WHERE id > ? AND tx != ? ORDER BY id LIMIT 1`, c.ID, c.Tx)
+	if err != nil {
+		return 0, err
+	}
+	if next == 0 { // the transaction is the newest in the log
+		return readHead(ec.ctx, conn)
+	}
+	return next - 1, nil
 }

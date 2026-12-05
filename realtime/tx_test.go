@@ -194,3 +194,19 @@ func TestMigratesChangeLogWithoutTx(t *testing.T) {
 		t.Fatalf("new change tx = %d, want %d", u.Tx, res.Tx)
 	}
 }
+
+func TestReplayUpdateEndsWhereTheTransactionEnds(t *testing.T) {
+	// a transaction writes accounts, then transfers: a replay of accounts
+	// alone must still report the transaction's true end, like live does
+	e := txEngine(t)
+	res := script(t, e, `
+		INSERT INTO accounts VALUES (1, 'a', 1);
+		INSERT INTO transfers (owner, amount) VALUES ('a', 5);
+		INSERT INTO transfers (owner, amount) VALUES ('a', 6);`)
+	script(t, e, `INSERT INTO transfers (owner, amount) VALUES ('a', 7);`)
+	waitHead(t, e, 4)
+	s := mustSubscribe(t, e, admin, since(0, "accounts"))
+	if u := nextUpdate(t, s); u.ID != res.ID || u.ID != 3 || len(u.Events) != 1 {
+		t.Fatalf("replayed update id = %d events = %d, want the transaction end %d", u.ID, len(u.Events), res.ID)
+	}
+}
