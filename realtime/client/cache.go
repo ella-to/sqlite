@@ -24,9 +24,17 @@ import (
 //     transparently when the server has pruned the history it needs.
 type Cache struct {
 	cfg    config
-	stream *Stream
+	stream *Stream // dedicated stream, nil for a subscription of a Conn
 
-	mu      sync.RWMutex
+	// conn and view are set for a subscription of a multiplexed Conn
+	conn   *Conn
+	view   string
+	spec   subscriptionSpec
+	resync bool // a reset was received: resubscribe without a cursor
+
+	// mu guards the cache; the caches of one Conn share their Conn's, so a
+	// transaction spanning several subscriptions is applied atomically
+	mu      *sync.RWMutex
 	tables  map[string]*tableCache
 	cursor  int64         // what the tables reflect
 	settled int64         // cursor whose callbacks have all run: what WaitFor waits on
@@ -87,6 +95,7 @@ func Open(ctx context.Context, endpoint string, q *Query, opts ...Option) (*Cach
 	}
 	c := &Cache{
 		stream:  stream,
+		mu:      &sync.RWMutex{},
 		tables:  map[string]*tableCache{},
 		changed: make(chan struct{}),
 		ready:   make(chan struct{}),
@@ -158,8 +167,16 @@ type callback func()
 
 // apply applies one transaction atomically, then runs the callbacks.
 func (c *Cache) apply(events []*Event, cursor int64) {
-	var cbs []callback
 	c.mu.Lock()
+	cbs, cursor := c.applyLocked(events, cursor)
+	c.mu.Unlock()
+	c.runCallbacks(cbs, cursor)
+}
+
+// applyLocked applies a transaction and returns its callbacks and the new
+// cursor.
+func (c *Cache) applyLocked(events []*Event, cursor int64) ([]callback, int64) {
+	var cbs []callback
 	for _, ev := range events {
 		tc := c.tables[ev.Table]
 		if tc == nil {
@@ -196,8 +213,7 @@ func (c *Cache) apply(events []*Event, cursor int64) {
 	}
 	cursor = max(c.cursor, cursor)
 	c.setCursorLocked(cursor)
-	c.mu.Unlock()
-	c.runCallbacks(cbs, cursor)
+	return cbs, cursor
 }
 
 func (c *Cache) changeCallback(cbs []callback, table string, old json.RawMessage, existed bool, row json.RawMessage) []callback {
@@ -216,11 +232,17 @@ func (c *Cache) changeCallback(cbs []callback, table string, old json.RawMessage
 // replace swaps in a snapshot, reporting the difference with the previous
 // content as inserts, updates and deletes.
 func (c *Cache) replace(snap map[string]*tableCache, cursor int64) {
+	c.mu.Lock()
+	cbs := c.replaceLocked(snap, cursor)
+	c.mu.Unlock()
+	c.runCallbacks(cbs, cursor)
+}
+
+func (c *Cache) replaceLocked(snap map[string]*tableCache, cursor int64) []callback {
 	if snap == nil {
 		snap = map[string]*tableCache{}
 	}
 	var cbs []callback
-	c.mu.Lock()
 	for name, tc := range snap {
 		var oldRows map[string]json.RawMessage
 		if prev := c.tables[name]; prev != nil {
@@ -247,8 +269,7 @@ func (c *Cache) replace(snap map[string]*tableCache, cursor int64) {
 	}
 	c.tables = snap
 	c.setCursorLocked(cursor) // a snapshot defines the position exactly
-	c.mu.Unlock()
-	c.runCallbacks(cbs, cursor)
+	return cbs
 }
 
 // setCursorLocked moves the cursor the tables reflect.
@@ -272,9 +293,22 @@ func (c *Cache) runCallbacks(cbs []callback, cursor int64) {
 
 func (c *Cache) finish(err error) {
 	c.mu.Lock()
+	if c.err != nil || isClosed(c.done) {
+		c.mu.Unlock()
+		return
+	}
 	c.err = err
 	c.mu.Unlock()
 	close(c.done)
+}
+
+func isClosed(ch chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 // Rows returns the cached rows of table, ordered by primary key.
@@ -371,8 +405,14 @@ func (c *Cache) Err() error {
 	return c.err
 }
 
-// Close stops the cache.
-func (c *Cache) Close() error { return c.stream.Close() }
+// Close stops the cache. A subscription of a Conn is unsubscribed; the
+// connection stays open.
+func (c *Cache) Close() error {
+	if c.conn != nil {
+		return c.conn.Unsubscribe(context.Background(), c.view)
+	}
+	return c.stream.Close()
+}
 
 // TxResult is the response of a reducer call.
 type TxResult struct {
