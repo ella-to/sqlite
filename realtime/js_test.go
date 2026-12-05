@@ -137,3 +137,81 @@ func TestJSClient(t *testing.T) {
 }
 
 func jsonNum(v any) string { b, _ := json.Marshal(v); return string(b) }
+
+// TestJSConnection runs testdata/connection_test.mjs: one stream carrying
+// several subscriptions, replaced and removed on the fly, atomic across
+// subscriptions, and resuming each from its cursor through a flaky network.
+func TestJSConnection(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	e := newEngine(t, nil)
+	mustScript(t, e.DB(), `
+		CREATE TABLE left (id INTEGER PRIMARY KEY, n INTEGER);
+		CREATE TABLE right (id INTEGER PRIMARY KEY, n INTEGER);`)
+	for _, tb := range []string{"left", "right"} {
+		mustTrack(t, e, tb)
+		mustPolicy(t, e, tb, Policy{Roles: []string{"user"}})
+	}
+	err = Reducer(e, "pair", func(rc *ReducerContext, in struct{ N int }) error {
+		if err := rc.Exec(`INSERT INTO left (n) VALUES (?)`, in.N); err != nil {
+			return err
+		}
+		return rc.Exec(`INSERT INTO right (n) VALUES (?)`, in.N)
+	}, AllowRoles("user"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Call(t.Context(), &Principal{ID: "a", Roles: []string{"user"}}, "pair", json.RawMessage(`{"N":1}`)); err != nil {
+		t.Fatal(err)
+	}
+
+	auth := &JWT{Secret: testSecret}
+	mux := http.NewServeMux()
+	mux.Handle("/realtime", e.Handler(auth))
+	mux.Handle("POST /call/{reducer}", e.CallHandler(auth))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(func() { srv.CloseClientConnections(); srv.Close() })
+
+	module := filepath.Join(t.TempDir(), "realtime.mjs")
+	if err := os.WriteFile(module, ClientJS(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script, _ := filepath.Abs("testdata/connection_test.mjs")
+	tok, err := SignJWT(testSecret, map[string]any{"sub": "alice", "roles": []string{"user"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, script, "file://"+module, srv.URL, tok).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node: %v\n%s", err, out)
+	}
+	var result struct {
+		Left    []int
+		Streams int
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		t.Fatalf("node output: %s", out)
+	}
+	var want []int
+	e.DB().Read(t.Context(), func(ctx context.Context, conn *sqlite.Conn) error {
+		stmt, err := conn.Prepare(ctx, `SELECT n FROM left ORDER BY id`)
+		if err != nil {
+			return err
+		}
+		for {
+			ok, err := stmt.Step()
+			if err != nil || !ok {
+				return err
+			}
+			want = append(want, int(stmt.ColumnInt64(0)))
+		}
+	})
+	if !slices.Equal(result.Left, want) {
+		t.Fatalf("js cache %v, database %v", result.Left, want)
+	}
+	t.Logf("js connection converged through %d streams", result.Streams)
+}

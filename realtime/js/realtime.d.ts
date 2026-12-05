@@ -157,3 +157,95 @@ export class Realtime<S extends Schema = Schema, R extends Reducers = Reducers> 
 export function connect<S extends Schema = Schema, R extends Reducers = Reducers>(
   options: Options<S, R>,
 ): Promise<Realtime<S, R>>
+
+// ---- one connection, many subscriptions ---------------------------------
+
+/**
+ * Options of a multiplexed connection: one stream (one HTTP connection)
+ * carrying any number of subscriptions, added and removed while it stays
+ * open. Mount the realtime handler for both GET and POST.
+ */
+export interface ConnectionOptions {
+  /** URL of the realtime handler, without a query. */
+  url: string
+  /** Base URL of the reducer handler; call() posts to `${callUrl}/${name}`. */
+  callUrl?: string
+  /** Sent as `Authorization: Bearer <token>`, never in the URL. */
+  token?: TokenSource
+  onStatus?: (status: Status, conn: Connection<any, any>) => void
+  /** fetch to use instead of globalThis.fetch. */
+  fetch?: typeof fetch
+}
+
+/** What to watch and how to be told, for one subscription of a Connection. */
+export interface SubscribeOptions<S extends Schema = Schema, R extends Reducers = Reducers> {
+  /** At least one table. */
+  tables: readonly TableRequest<S>[]
+  /**
+   * Run after the cache has the whole transaction. A transaction touching
+   * several subscriptions is applied to all of them before any callback
+   * runs, so callbacks always see the subscriptions consistent.
+   */
+  onInsert?: (table: TableName<S>, row: AnyRow<S>, sub: Subscription<S, R>) => void
+  onUpdate?: (table: TableName<S>, oldRow: AnyRow<S>, newRow: AnyRow<S>, sub: Subscription<S, R>) => void
+  onDelete?: (table: TableName<S>, row: AnyRow<S>, sub: Subscription<S, R>) => void
+  onTx?: (cursor: number, sub: Subscription<S, R>) => void
+}
+
+/** One subscription of a Connection: a cache like Realtime's. */
+export class Subscription<S extends Schema = Schema, R extends Reducers = Reducers> {
+  /** The subscription's name on its connection. */
+  readonly id: string
+  readonly conn: Connection<S, R>
+  /** The last complete transaction in the cache, null before the snapshot. */
+  readonly cursor: number | null
+  /** True once unsubscribed, replaced or the connection closed. */
+  readonly closed: boolean
+  /** Resolves once the snapshot is in the cache. */
+  readonly ready: Promise<this>
+
+  rows<T extends TableName<S>>(table: T): S[T][]
+  get<T extends TableName<S>>(table: T, ...key: KeyValue[]): S[T] | undefined
+  size(table: TableName<S>): number
+  /** Runs a reducer; unless wait is false, resolves once this subscription reflects it. */
+  call<N extends keyof R & string>(reducer: N, args?: R[N], options?: CallOptions): Promise<CallResult>
+  waitFor(id: number): Promise<void>
+  /** Unsubscribes; the connection stays open. */
+  close(): Promise<void>
+}
+
+/**
+ * A single stream carrying many subscriptions. After a reconnect every
+ * subscription resumes from its own cursor, declared in the reconnect
+ * request itself.
+ */
+export class Connection<S extends Schema = Schema, R extends Reducers = Reducers> {
+  constructor(options: ConnectionOptions)
+
+  readonly url: string
+  readonly callUrl: string | null
+  /** The server side connection id; it changes after a reconnect. */
+  readonly id: string | null
+  readonly closed: boolean
+  readonly subscriptions: Subscription<S, R>[]
+  /** Resolves once the server has accepted the connection. */
+  readonly ready: Promise<this>
+
+  /**
+   * Adds the subscription id, or replaces the one with that id (switching a
+   * filter, say), and resolves with it once its snapshot is in the cache.
+   * Ids use letters, digits, "-" and "_". Rejects with CallError when the
+   * server refuses it (403, 404, ...).
+   */
+  subscribe(id: string, options: SubscribeOptions<S, R>): Promise<Subscription<S, R>>
+  unsubscribe(id: string): Promise<void>
+  /** Runs a reducer; unless wait is false, resolves once every subscription reflects it. */
+  call<N extends keyof R & string>(reducer: N, args?: R[N], options?: CallOptions): Promise<CallResult>
+  /** Ends the stream and every subscription. */
+  close(): void
+}
+
+/** Opens a Connection and resolves with it once the server has accepted it. */
+export function openConnection<S extends Schema = Schema, R extends Reducers = Reducers>(
+  options: ConnectionOptions,
+): Promise<Connection<S, R>>
