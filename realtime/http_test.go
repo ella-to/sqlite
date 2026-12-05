@@ -351,7 +351,7 @@ func TestHTTPErrors(t *testing.T) {
 		{"missing table", "", admin, "GET", 400},
 		{"bad filter", "?table=msgs&msgs.body=zz.1", admin, "GET", 400},
 		{"future cursor via header", "?table=msgs", admin, "GET", 200}, // reset event, see below
-		{"post", "?table=msgs", admin, "POST", 405},
+		{"put", "?table=msgs", admin, "PUT", 405},
 	}
 	for _, c := range cases {
 		req, _ := http.NewRequest(c.method, u+c.query, nil)

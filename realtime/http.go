@@ -206,9 +206,16 @@ func (e *Engine) Handler(auth Authenticator, opts ...HandlerOption) http.Handler
 }
 
 func (e *Engine) serveSSE(w http.ResponseWriter, r *http.Request, auth Authenticator, cfg *handlerConfig) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	switch {
+	case r.Method == http.MethodPost:
+		e.serveControl(w, r, auth, cfg)
+		return
+	case r.Method != http.MethodGet:
+		w.Header().Set("Allow", "GET, POST")
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	case isTrue(r.URL.Query().Get("connect")):
+		e.serveConnection(w, r, auth, cfg)
 		return
 	}
 	if auth == nil {
@@ -359,19 +366,7 @@ func writeSnapshot(pusher *sse.HttpPusher, snap *Snapshot) error {
 		key, _ := json.Marshal(t.Key)
 		for start := 0; start == 0 || start < len(t.Rows); start += snapshotChunk {
 			rows := t.Rows[start:min(start+snapshotChunk, len(t.Rows))]
-			d := fmt.Appendf(nil, `{"seq":%d,"table":`, seq)
-			d = appendJSONString(d, t.Table)
-			d = append(d, `,"key":`...)
-			d = append(d, key...)
-			d = append(d, `,"rows":[`...)
-			for i, r := range rows {
-				if i > 0 {
-					d = append(d, ',')
-				}
-				d = append(d, r...)
-			}
-			d = append(d, "]}"...)
-			if err := pusher.WriteBytes(nil, EventSnapshot, d); err != nil {
+			if err := pusher.WriteBytes(nil, EventSnapshot, snapshotData(seq, t.Table, key, rows)); err != nil {
 				return err
 			}
 			seq++
@@ -387,6 +382,205 @@ func lifecycleErr(err error) error {
 	return err
 }
 
+func isTrue(s string) bool { return s == "1" || strings.EqualFold(s, "true") }
+
+// authenticate resolves the principal of a request, or writes the error.
+func authenticate(w http.ResponseWriter, r *http.Request, auth Authenticator) *Principal {
+	if auth == nil {
+		http.Error(w, "no authenticator configured", http.StatusInternalServerError)
+		return nil
+	}
+	p, err := auth.Authenticate(r)
+	if err == nil && p == nil {
+		err = ErrUnauthorized
+	}
+	if err != nil {
+		writeError(w, err)
+		return nil
+	}
+	return p
+}
+
+// maxControlBody bounds a subscription control request.
+const maxControlBody = 1 << 20
+
+// serveConnection serves a multiplexed stream: GET ...?connect=1, with the
+// initial subscriptions, if any, as a JSON list in subs=.
+func (e *Engine) serveConnection(w http.ResponseWriter, r *http.Request, auth Authenticator, cfg *handlerConfig) {
+	principal := authenticate(w, r, auth)
+	if principal == nil {
+		return
+	}
+	var specs []SubscriptionSpec
+	if raw := r.URL.Query().Get("subs"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &specs); err != nil {
+			writeError(w, fmt.Errorf("%w: subs must be a JSON list of subscriptions: %v", ErrInvalid, err))
+			return
+		}
+	}
+
+	ctx := r.Context()
+	if exp, ok := numericClaim(principal.Claims, "exp"); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.Unix(exp, 0))
+		defer cancel()
+	}
+
+	connected, disconnected := e.lifecycle()
+	if connected != nil {
+		if _, err := e.run(ctx, principal, connected); err != nil {
+			writeError(w, lifecycleErr(err))
+			return
+		}
+	}
+	if disconnected != nil {
+		defer func() {
+			dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			defer cancel()
+			if _, err := e.run(dctx, principal, disconnected); err != nil {
+				e.log.Error("realtime: client disconnected hook failed", "principal", principal.ID, "error", err)
+			}
+		}()
+	}
+
+	c := e.openConnection(principal)
+	defer c.close()
+	views, err := e.buildViews(ctx, r, c, specs, cfg)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if err := c.add(views); err != nil {
+		closeViews(views)
+		writeError(w, err)
+		return
+	}
+
+	pusher, err := sse.CreateHttpPusher(w,
+		sse.WithHttpPusherPingDuration(cfg.ping),
+		sse.WithHttpPusherWriteTimeout(cfg.writeTimeout),
+	)
+	if err != nil {
+		if errors.Is(err, http.ErrNotSupported) {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+		}
+		return
+	}
+	defer pusher.Close()
+
+	hello := appendJSONString([]byte(`{"conn":`), c.id)
+	hello = append(hello, '}')
+	if err := pusher.PushBytes(nil, EventConnected, hello); err != nil {
+		return
+	}
+	_ = c.serve(ctx, pusher, cfg.maxBatch)
+}
+
+// buildViews creates the subscribers of specs; on error none is left.
+func (e *Engine) buildViews(ctx context.Context, r *http.Request, c *connection, specs []SubscriptionSpec, cfg *handlerConfig) ([]*connView, error) {
+	var views []*connView
+	seen := map[string]bool{}
+	for _, spec := range specs {
+		req, err := spec.Request()
+		if err == nil && seen[spec.ID] {
+			err = fmt.Errorf("%w: subscription %q given twice", ErrInvalid, spec.ID)
+		}
+		if err == nil && cfg.onConnect != nil {
+			err = cfg.onConnect(r, c.principal, &req)
+		}
+		var v *connView
+		if err == nil {
+			v, err = c.newView(ctx, spec.ID, req)
+		}
+		if err != nil {
+			closeViews(views)
+			return nil, err
+		}
+		seen[spec.ID] = true
+		views = append(views, v)
+	}
+	return views, nil
+}
+
+func closeViews(views []*connView) {
+	for _, v := range views {
+		if v.sub != nil {
+			v.sub.Close()
+		}
+	}
+}
+
+// ControlRequest changes the subscriptions of a multiplexed connection:
+// POST it as JSON to the realtime handler, authenticated as the principal
+// that opened the connection.
+type ControlRequest struct {
+	Conn        string             `json:"conn"`
+	Subscribe   []SubscriptionSpec `json:"subscribe,omitempty"`
+	Unsubscribe []string           `json:"unsubscribe,omitempty"`
+}
+
+// ControlResponse lists the subscriptions a ControlRequest created.
+type ControlResponse struct {
+	Subscribed []SubscribedView `json:"subscribed"`
+}
+
+// SubscribedView describes one created subscription.
+type SubscribedView struct {
+	ID    string `json:"id"`
+	Start int64  `json:"start"`
+	// Reset is set when the subscription asked to resume from a pruned
+	// cursor without cache mode: the stream announces it with a reset.
+	Reset bool `json:"reset,omitempty"`
+}
+
+func (e *Engine) serveControl(w http.ResponseWriter, r *http.Request, auth Authenticator, cfg *handlerConfig) {
+	principal := authenticate(w, r, auth)
+	if principal == nil {
+		return
+	}
+	var req ControlRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxControlBody))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid control request: "+err.Error())
+		return
+	}
+	c, err := e.lookupConnection(req.Conn, principal)
+	if err != nil {
+		// 410, not 404: clients must tell "this stream is gone, the next
+		// one will carry the subscription" apart from "no such table"
+		writeJSONError(w, http.StatusGone, err.Error())
+		return
+	}
+	views, err := e.buildViews(r.Context(), r, c, req.Subscribe, cfg)
+	if err == nil {
+		if err = c.add(views); err != nil {
+			closeViews(views)
+		}
+	}
+	if err != nil {
+		code := StatusCode(err)
+		msg := err.Error()
+		if code == http.StatusInternalServerError {
+			msg = "internal error"
+		}
+		writeJSONError(w, code, msg)
+		return
+	}
+	c.remove(req.Unsubscribe)
+
+	resp := ControlResponse{Subscribed: []SubscribedView{}}
+	for _, v := range views {
+		sv := SubscribedView{ID: v.id, Reset: v.gone != nil}
+		if v.sub != nil {
+			sv.Start = v.sub.Start()
+		}
+		resp.Subscribed = append(resp.Subscribed, sv)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
 // StatusCode maps an error of this package to an HTTP status code.
 func StatusCode(err error) int {
 	switch {
@@ -396,6 +590,8 @@ func StatusCode(err error) int {
 		return http.StatusForbidden
 	case errors.Is(err, ErrUnknownTable):
 		return http.StatusNotFound
+	case errors.Is(err, ErrUnknownConnection):
+		return http.StatusGone
 	case errors.Is(err, ErrInvalid):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrSnapshotTooLarge):

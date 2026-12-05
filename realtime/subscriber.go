@@ -75,6 +75,11 @@ type Subscriber struct {
 	flat       []*Event // rest of the update being handed out by Next
 	flatEnd    int64    // its id: the cursor once flat is drained
 	snapshot   *Snapshot
+
+	// set when the subscriber is one subscription of a multiplexed
+	// connection: the hub wakes conn instead of relying on channel reads
+	conn *connection
+	view string
 }
 
 // Subscribe registers a subscription for principal. It fails with
@@ -82,6 +87,10 @@ type Subscriber struct {
 // principal's policies, ErrUnknownTable for untracked tables and a
 // *HistoryGoneError when Since points to pruned history.
 func (e *Engine) Subscribe(ctx context.Context, p *Principal, req Request) (*Subscriber, error) {
+	return e.subscribe(ctx, p, req, nil, "")
+}
+
+func (e *Engine) subscribe(ctx context.Context, p *Principal, req Request, conn *connection, view string) (*Subscriber, error) {
 	if p == nil {
 		p = &Principal{}
 	}
@@ -100,6 +109,8 @@ func (e *Engine) Subscribe(ctx context.Context, p *Principal, req Request) (*Sub
 		tables:    make(map[string]*tableSub, len(req.Tables)),
 		ch:        make(chan *TxUpdate, e.opts.bufferSize),
 		done:      make(chan struct{}),
+		conn:      conn,
+		view:      view,
 	}
 	if err := e.compile(s, req); err != nil {
 		return nil, err

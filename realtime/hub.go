@@ -37,6 +37,11 @@ type hub struct {
 	// waits for its cursor to pass the transaction it made, even when the
 	// transaction changed nothing it can see.
 	wantCP map[string]int64
+
+	// woken collects the multiplexed connections that received updates in
+	// the current step: each is woken once, after the whole batch has been
+	// queued, so its writer never sees part of a transaction
+	woken map[*connection]struct{}
 }
 
 type entry struct {
@@ -53,6 +58,7 @@ func newHub(e *Engine, head int64, conn *sqlite.Conn) *hub {
 		subs:    map[*Subscriber]struct{}{},
 		ec:      newEvalCtx(e.ctx, conn),
 		wantCP:  map[string]int64{},
+		woken:   map[*connection]struct{}{},
 	}
 	h.lastID.Store(head)
 	return h
@@ -101,6 +107,7 @@ func (h *hub) step() (more bool, err error) {
 	ctx := h.e.ctx
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	defer h.wakeConnsLocked() // runs before the unlock
 
 	after := h.lastID.Load()
 	if len(h.subs) == 0 {
@@ -170,7 +177,26 @@ func (h *hub) dispatchLocked(changes []*Change) {
 	for _, s := range dead {
 		h.removeLocked(s)
 		s.fail(ErrSlowConsumer)
+		h.touchLocked(s) // its connection must notice and end the stream
 	}
+}
+
+// testDispatchHook, when set by tests, runs before each update is queued,
+// widening the window in which a reader could observe a half queued
+// transaction.
+var testDispatchHook func()
+
+func (h *hub) touchLocked(s *Subscriber) {
+	if s.conn != nil {
+		h.woken[s.conn] = struct{}{}
+	}
+}
+
+func (h *hub) wakeConnsLocked() {
+	for c := range h.woken {
+		c.notify()
+	}
+	clear(h.woken)
 }
 
 func (h *hub) dispatchTxLocked(group []*Change, dead []*Subscriber) []*Subscriber {
@@ -219,9 +245,13 @@ func (h *hub) dispatchTxLocked(group []*Change, dead []*Subscriber) []*Subscribe
 			u = &TxUpdate{Tx: last.Tx, ID: last.ID, Events: s.acc}
 			s.acc = nil // the update owns the slice now
 		}
+		if testDispatchHook != nil {
+			testDispatchHook()
+		}
 		select {
 		case s.ch <- u:
 			s.lastQueued = last.ID
+			h.touchLocked(s)
 		default:
 			s.dead = true
 			dead = append(dead, s)
@@ -262,6 +292,7 @@ func (h *hub) checkpointWaitersLocked() {
 		select {
 		case s.ch <- cp:
 			s.lastQueued = head
+			h.touchLocked(s)
 		default:
 		}
 	}
@@ -292,6 +323,7 @@ func (h *hub) sweepLocked() {
 		select {
 		case s.ch <- cp:
 			s.lastQueued = head
+			h.touchLocked(s)
 		default:
 			// full queue: the subscriber is busy anyway, skip
 		}

@@ -153,6 +153,9 @@ type Engine struct {
 	roles    map[string][]string // role -> inherited roles
 	reducers map[string]*reducer
 
+	connsMu sync.Mutex
+	conns   map[string]*connection
+
 	onClientConnected    func(rc *ReducerContext) error
 	onClientDisconnected func(rc *ReducerContext) error
 
@@ -173,6 +176,7 @@ type options struct {
 	sendOldRecord      bool
 	maxSubscribers     int
 	snapshotLimit      int
+	maxViews           int
 	retention          Retention
 	logger             *slog.Logger
 }
@@ -285,6 +289,7 @@ func New(ctx context.Context, db *sqlite.Database, opts ...Option) (*Engine, err
 		checkpointInterval: 5 * time.Second,
 		sendOldRecord:      true,
 		snapshotLimit:      100_000,
+		maxViews:           64,
 	}
 	for _, opt := range opts {
 		if err := opt(&o); err != nil {
@@ -311,6 +316,7 @@ func New(ctx context.Context, db *sqlite.Database, opts ...Option) (*Engine, err
 		policies: map[string][]*Policy{},
 		roles:    map[string][]string{},
 		reducers: map[string]*reducer{},
+		conns:    map[string]*connection{},
 		ctx:      runCtx,
 		cancel:   cancel,
 		closed:   make(chan struct{}),

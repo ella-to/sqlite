@@ -174,6 +174,8 @@ const (
 	EventReady      = "ready"
 	EventReset      = "reset"
 	EventSnapshot   = "snapshot"
+	// EventConnected opens a multiplexed connection: {"conn":"<id>"}.
+	EventConnected = "connected"
 )
 
 // event returns the (cached) event for the given view of the change, or nil
