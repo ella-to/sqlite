@@ -8,7 +8,10 @@
 //	  - browsers keep a local cache with realtime.js: a snapshot first, then
 //	    transactions applied atomically; render() only ever sees whole moves
 //	  - a reducer call resolves once the caller's cache has its own write
-//	  - presence comes from the client connected/disconnected hooks
+//	  - the page holds ONE stream (openConnection) with two subscriptions,
+//	    cards and presence; a transaction touching both applies to both at once
+//	  - presence comes from the client connected/disconnected hooks: one per
+//	    page, however many subscriptions it has
 //	  - a JWT claim scopes everything to one board (row level security)
 //
 // The /api/login endpoint mints tokens for any name: it is for the demo only.
@@ -97,7 +100,7 @@ func main() {
 		w.Write(indexHTML)
 	})
 	mux.Handle("GET /realtime.js", realtime.ClientScript())
-	mux.Handle("GET /realtime", engine.Handler(auth))
+	mux.Handle("/realtime", engine.Handler(auth)) // GET streams, POST manages subscriptions
 	mux.Handle("POST /call/{reducer}", engine.CallHandler(auth))
 	mux.HandleFunc("POST /api/login", login([]byte(*secret)))
 

@@ -42,11 +42,11 @@
 </template>
 
 <script type="module">
-import { connect } from '/realtime.js'
+import { openConnection } from '/realtime.js'
 
 const LANES = ['todo', 'doing', 'done']
 const $ = (s) => document.querySelector(s)
-let db, me, flash = new Set()
+let conn, cards, presence, me, flash = new Set()
 
 $('#login').addEventListener('submit', async (e) => {
   e.preventDefault()
@@ -58,16 +58,26 @@ $('#login').addEventListener('submit', async (e) => {
   document.body.append($('#app').content.cloneNode(true))
   $('#title').textContent = 'board: ' + form.get('board')
 
-  // the cache: snapshot first, then whole transactions; render on each one
-  db = await connect({
+  // one stream for the whole page, however many subscriptions it holds
+  conn = await openConnection({
     url: '/realtime',
     callUrl: '/call',
     token,
-    tables: ['cards', 'presence'],
-    onUpdate: (table, old, row) => { if (table === 'cards' && row.updated_by !== me) flash.add(row.id) },
-    onInsert: (table, row) => { if (table === 'cards' && row.updated_by !== me) flash.add(row.id) },
-    onTx: (cursor, cache) => { db = cache; render() },
     onStatus: (s) => { $('#status').textContent = s },
+  })
+  // each subscription is a cache: snapshot first, then whole transactions;
+  // callbacks get the subscription as their last argument because they
+  // first run before subscribe() returns
+  const mark = (table, row) => { if (row.updated_by !== me) flash.add(row.id) }
+  cards = await conn.subscribe('cards', {
+    tables: ['cards'],
+    onInsert: mark,
+    onUpdate: (table, old, row) => mark(table, row),
+    onTx: (cursor, sub) => { cards = sub; render() },
+  })
+  presence = await conn.subscribe('presence', {
+    tables: ['presence'],
+    onTx: (cursor, sub) => { presence = sub; render() },
   })
   render()
 })
@@ -75,16 +85,17 @@ $('#login').addEventListener('submit', async (e) => {
 // every reducer call resolves once our own cache has the change
 async function call(reducer, args) {
   $('#error').textContent = ''
-  try { await db.call(reducer, args) } catch (err) { $('#error').textContent = err.message }
+  try { await conn.call(reducer, args) } catch (err) { $('#error').textContent = err.message }
 }
 
 function render() {
-  $('#who').replaceChildren(...db.rows('presence').map((p) => el('span', p.user + (p.user === me ? ' (you)' : ''))))
-  const cards = db.rows('cards')
+  if (!cards || !presence) return
+  $('#who').replaceChildren(...presence.rows('presence').map((p) => el('span', p.user + (p.user === me ? ' (you)' : ''))))
+  const rows = cards.rows('cards')
   $('#lanes').replaceChildren(...LANES.map((lane, i) => {
     const box = el('section', null, 'lane')
     box.append(el('h2', lane))
-    for (const c of cards.filter((c) => c.lane === lane).sort((a, b) => a.pos - b.pos)) {
+    for (const c of rows.filter((c) => c.lane === lane).sort((a, b) => a.pos - b.pos)) {
       const card = el('div', null, 'card' + (flash.has(c.id) ? ' flash' : ''))
       card.append(el('div', c.title), el('div', `#${c.id} · by ${c.updated_by}`, 'meta'))
       const actions = el('div', null, 'actions')
