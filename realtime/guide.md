@@ -13,6 +13,7 @@ A walk through the examples, from the smallest setup to full applications. Every
 | 5 | [Sync](#5-offline-sync) | `go run ./examples/sync` | offline devices, resume, reset |
 | 6 | [Job queue](#6-job-queue-in-process) | `go run ./examples/jobqueue` | in-process subscribers, filters as queues |
 | 7 | [Board](#7-board-spacetimedb-style) | `go run ./examples/board` | reducers, client caches, atomic transactions, presence |
+| 8 | [Multiplex](#8-one-stream-many-subscriptions) | `go run ./examples/multiplex` | one connection carrying many subscriptions |
 | | [Cheat sheet](#cheat-sheet) | | rules, query syntax, events, clients |
 
 ---
@@ -730,6 +731,135 @@ What this example demonstrates:
 
 ---
 
+## 8. One stream, many subscriptions
+
+[`examples/multiplex`](examples/multiplex/main.go). A client that watches several things (the open room, its inbox, who is online) can open a stream for each, or put them all on **one connection**. You choose when you create each subscription.
+
+### Server: nothing to add
+
+The same handler serves both. Mount it for GET (streams) and POST (subscription changes):
+
+```go
+mux.Handle("/realtime", engine.Handler(auth))
+engine.OnClientConnected(fn)    // once per connection, not per subscription
+engine.OnClientDisconnected(fn)
+```
+
+Optional limit:
+
+```go
+realtime.New(ctx, db, realtime.WithMaxSubscriptionsPerConnection(32)) // default 64
+```
+
+### Go
+
+```go
+// dedicated: one stream per cache
+inbox, _ := client.Open(ctx, base+"/realtime", client.NewQuery().Table("inbox"), client.WithToken(tok))
+
+// shared: one stream, many caches
+conn, _ := client.Connect(ctx, base+"/realtime", client.WithToken(tok), client.WithCallURL(base+"/call"))
+defer conn.Close()
+
+room, _ := conn.Open(ctx, "room", client.NewQuery().Table("messages").Where("messages", "room", "eq", "general"))
+inbox, _ := conn.Open(ctx, "inbox", client.NewQuery().Table("inbox"),
+    client.OnInsert(func(table string, row json.RawMessage) {
+        // a transaction reaching several subscriptions is applied to all
+        // of them before any callback runs: room already has the message
+    }))
+online, _ := conn.Open(ctx, "online", client.NewQuery().Table("online"))
+
+// switch rooms on the same stream
+room.Close() // unsubscribes, the connection stays
+room, _ = conn.Open(ctx, "room", client.NewQuery().Table("messages").Where("messages", "room", "eq", "random"))
+
+res, _ := conn.Call(ctx, "send", map[string]string{"Room": "random", "Body": "on it"})
+// every cache of the connection is at res.ID now
+```
+
+### Browser
+
+```js
+import { openConnection } from '/realtime.js'
+
+const conn = await openConnection({ url: '/realtime', callUrl: '/call', token })
+const inbox = await conn.subscribe('inbox', { tables: ['inbox'], onInsert: (t, row) => toast(row.text) })
+let room = await conn.subscribe('room', { tables: [{ table: 'messages', where: { room: 'eq.general' } }] })
+
+// subscribing again with the same id replaces it: new filter, new snapshot
+room = await conn.subscribe('room', { tables: [{ table: 'messages', where: { room: 'eq.random' } }] })
+
+await conn.call('send', { Room: 'random', Body: 'hi' }) // waits for every subscription
+await room.close()
+conn.close()
+```
+
+The board example uses exactly this: one connection per page, with `cards` and `presence` subscriptions.
+
+### Output
+
+```
+1. dedicated streams
+   three caches, three streams:         streams=3 subscriptions=3
+
+2. one connection
+   three subscriptions, one stream:     streams=1 subscriptions=3
+   online: alice
+   #general: hello
+
+3. switch to #random on the same stream
+   #random: cats!
+   after switching:                     streams=1 subscriptions=3
+
+4. bob mentions alice in #random
+   inbox: bob mentioned you in #random (room cache already has 2 messages)
+   #random: cats!, @alice look
+
+5. alice replies
+   call returned at change 6; every cache is there: room=6 inbox=6 online=6
+   #random: cats!, @alice look, on it
+```
+
+### On the wire
+
+```
+GET /realtime?connect=1&subs=[{"id":"room","tables":[{"table":"messages","where":{"room":["eq.general"]}}],"snapshot":true}]
+
+event: connected
+data: {"conn":"7Q2M4KJHC6Z5WXQ3D2R7N5B4AE"}
+
+event: room:snapshot
+data: {"seq":0,"table":"messages","key":["id"],"rows":[{"id":1,"room":"general","author":"bob","body":"hello"}]}
+
+id: 2
+event: room:ready
+data: {"start":2,"snapshot":true}
+
+event: room:change                <- one transaction, two subscriptions,
+data: {"id":5,"table":"messages","type":"INSERT",...,"tx":5}
+
+id: 6                             <- one closing id: apply both together
+event: inbox:change
+data: {"id":6,"table":"inbox","type":"INSERT",...,"tx":5}
+```
+
+```sh
+curl -XPOST localhost:8080/realtime -H "Authorization: Bearer $TOKEN" -d '{
+  "conn": "7Q2M4KJHC6Z5WXQ3D2R7N5B4AE",
+  "subscribe": [{"id": "inbox", "tables": [{"table": "inbox"}], "snapshot": true}],
+  "unsubscribe": ["room"]
+}'
+{"subscribed":[{"id":"inbox","start":6}]}
+```
+
+What this example demonstrates:
+
+- A reconnecting client re-declares every subscription with its own cursor in the `subs` parameter. Each one resumes where it was, in a single request.
+- Snapshots and replayed history are merged with live updates in change-id order, so subscriptions stay consistent with each other even while catching up.
+- Connection ids are only usable by the principal that opened the stream. Anyone else gets `410`, the same as for a connection that's gone.
+
+---
+
 ## Cheat sheet
 
 ### Engine
@@ -781,6 +911,9 @@ realtime.Func(func(p *realtime.Principal, row realtime.Row) bool {
          &messages.deleted_at=is.null          is.null is.notnull is.true is.false
          &since=1234                           replay after change 1234
          &snapshot=1                           cache mode: every visible row first
+
+/realtime?connect=1&subs=[...]                 one stream, many subscriptions
+POST /realtime {"conn","subscribe","unsubscribe"}   change them while it is open
          &access_token=<jwt>                   or Authorization: Bearer
 ```
 

@@ -20,6 +20,7 @@ Realtime change streams for [`ella.to/sqlite`](https://pkg.go.dev/ella.to/sqlite
 - **Resumable streams.** Change ids are SSE event ids. A reconnecting device sends `Last-Event-ID` and the server replays what it missed from the log. If that history has been pruned, the server sends a `reset` event.
 - **Transactions arrive whole.** Every change made in one `Engine.Write` (or reducer call) reaches a subscriber as one unit, and clients apply it atomically. Nobody ever sees half of a transfer or half of a move.
 - **SpacetimeDB-style apps.** Reducers are typed Go functions that clients call as the write path; each runs as one transaction with the caller as `Sender`. Client caches (Go and JS) start from a consistent snapshot, apply transactions atomically, and let a caller read its own write as soon as the call returns. Connect/disconnect hooks handle presence.
+- **One stream per client.** A client can put any number of subscriptions on one SSE stream and add, switch or drop them while it stays open, or give a subscription its own stream; it chooses per subscription. A transaction that reaches several subscriptions is applied to all of them at once, and each resumes from its own cursor after a reconnect.
 - **Built for speed.** Each event variant is encoded once and the same bytes go to every subscriber with that view. Policy checks cost about 85 ns per subscriber, and slow clients are disconnected instead of stalling everyone else.
 
 ```
@@ -54,7 +55,7 @@ engine.AddPolicy("messages", realtime.Policy{
 })
 engine.AddPolicy("messages", realtime.Policy{Name: "admins", Roles: []string{"admin"}})
 
-http.Handle("/realtime", engine.Handler(&realtime.JWT{Secret: secret}))
+http.Handle("/realtime", engine.Handler(&realtime.JWT{Secret: secret})) // GET streams, POST manages connections
 
 // write through the engine so subscribers are woken immediately
 engine.Write(ctx, func(ctx context.Context, conn *sqlite.Conn) error { ... })
@@ -93,7 +94,8 @@ for {
 | [`examples/sync`](examples/sync) | An offline-first device replica: snapshot, live updates, going offline, resuming from the cursor, and recovering after the server pruned its history |
 | [`examples/multitenant`](examples/multitenant) | SaaS tenant isolation via JWT claims, a `billing` role that inherits `member` and sees more columns, a client filter, `OnConnect` rejecting suspended tenants, and the 403 for filtering on a hidden column |
 | [`examples/jobqueue`](examples/jobqueue) | In-process workers with no HTTP: filters used as a queue, atomic claiming, retries redelivered through visibility transitions, and resuming from a persisted cursor |
-| [`examples/board`](examples/board) | **SpacetimeDB-style** collaborative kanban: reducers as the only write path, `realtime.js` client caches, atomic multi-row moves, read-your-writes and presence hooks. Run it with `go run ./examples/board` and open http://localhost:8080 in two windows |
+| [`examples/board`](examples/board) | **SpacetimeDB-style** collaborative kanban: reducers as the only write path, one `realtime.js` connection per page carrying the `cards` and `presence` subscriptions, atomic multi-row moves, read-your-writes and presence hooks. Run it with `go run ./examples/board` and open http://localhost:8080 in two windows |
+| [`examples/multiplex`](examples/multiplex) | One stream versus one per subscription: three subscriptions on one connection, switching rooms without reopening, and one transaction reaching two subscriptions at once |
 | [`example_test.go`](example_test.go) | Runnable godoc examples with verified output |
 
 ## Reducers and client caches
@@ -157,6 +159,44 @@ How it holds together:
 
 Tested end to end, including through a fake network that cuts the stream mid-transaction: both the Go and JS caches converge to exactly the database content and never expose half a transaction.
 
+## One stream, many subscriptions
+
+Every subscription can have its own stream, as above, or share one **connection** with any number of other subscriptions. You choose per subscription when you create it. A connection keeps one HTTP connection per client however much it watches. Browsers allow about 6 HTTP/1.1 connections per host, shared by every tab, so a page that watches several things can otherwise run out. On the server, a large number of clients can be served with one stream each.
+
+```js
+import { openConnection } from '/realtime.js'
+
+const conn = await openConnection({ url: '/realtime', callUrl: '/call', token })
+const members = await conn.subscribe('members', { tables: ['room_members'], onTx: renderRooms })
+let room = await conn.subscribe('room', { tables: [{ table: 'messages', where: { room_id: 'eq.7' } }] })
+
+// switch rooms: same id, new filter, fresh snapshot, same stream
+room = await conn.subscribe('room', { tables: [{ table: 'messages', where: { room_id: 'eq.8' } }] })
+await room.close()                       // unsubscribe; members keeps streaming
+await conn.call('send', { room_id: 8 })  // resolves once every subscription has the change
+```
+
+```go
+conn, _ := client.Connect(ctx, "http://host/realtime", client.WithToken(tok), client.WithCallURL("http://host/call"))
+orders, _ := conn.Open(ctx, "orders", client.NewQuery().Table("orders"))
+payments, _ := conn.Open(ctx, "payments", client.NewQuery().Table("payments"))
+conn.Call(ctx, "buy", args) // waits for every cache of the connection
+```
+
+How it works:
+
+- **Wire format.** `GET /realtime?connect=1` opens the stream, and the first event is `connected {"conn":"<id>"}`. Subscriptions are added, replaced and removed with `POST /realtime`, and every frame is typed `<subscription>:<kind>`: `room:snapshot`, `room:change`, `room:checkpoint`, and so on. Mount the handler for both methods.
+- **Atomic across subscriptions.** The writer merges the subscriptions in change-id order, including their snapshots and replayed history. A transaction that reaches several subscriptions goes out as one unit with a single closing `id:`, and the clients apply all of it before any callback runs. The writer only takes updates the hub has completely dispatched, so even a slow client never sees part of a transaction.
+- **Per-subscription cursors.** One stream can't share a single `Last-Event-ID`, so each subscription has its own cursor. A reconnecting client declares its subscriptions and their cursors in the reconnect request itself (`subs=<json>`), and resuming costs one round trip.
+- **One client, one stream.** `OnClientConnected` and `OnClientDisconnected` run once per connection, not once per subscription. Each subscription keeps its own queue, policies and slow-consumer limit; if any of them falls behind, the connection ends and the client resumes.
+- **Security.** Connection ids are 128-bit random. Control requests must authenticate as the principal that opened the stream, and anyone else gets `410`, exactly like a connection that no longer exists, so ids can't be probed. Every subscription is checked against the stream owner's policies, and `WithOnConnect` applies to each one. `WithMaxSubscriptionsPerConnection` (default 64) caps a connection.
+
+| Control | Body |
+|---|---|
+| `POST /realtime` | `{"conn":"<id>","subscribe":[{"id":"room","tables":[{"table":"messages","ops":["insert"],"where":{"room_id":"eq.7"}}],"snapshot":true,"since":123}],"unsubscribe":["old"]}` |
+| response | `{"subscribed":[{"id":"room","start":456}]}`; a batch is atomic, so if one subscription is refused, none is added |
+| errors | `400` malformed or over the limit, `403` forbidden, `404` unknown table, `410` the connection is gone (reconnect) |
+
 ## SSE protocol
 
 `GET /realtime?<query>` with `Authorization: Bearer <jwt>` or `?access_token=<jwt>` (browsers' `EventSource` can't set headers).
@@ -170,6 +210,7 @@ Tested end to end, including through a fake network that cuts the stream mid-tra
 | `messages.deleted_at=is.null` | `is.null`, `is.notnull`, `is.true`, `is.false` |
 | `since=1234` | replay changes after id 1234 (`Last-Event-ID` header wins) |
 | `snapshot=1` | cache mode: start with every visible row, unless resuming |
+| `connect=1&subs=[...]` | a multiplexed connection, see [One stream, many subscriptions](#one-stream-many-subscriptions) |
 
 | Event | Data | Notes |
 |---|---|---|
@@ -179,7 +220,7 @@ Tested end to end, including through a fake network that cuts the stream mid-tra
 | `checkpoint` | `{"id":N}` | only advances the client's `Last-Event-ID`, so a client that sees few events doesn't replay a long stretch of irrelevant log |
 | `reset` | `{"since","pruned_upto","head"}` | the cursor is too old: reload the state and resubscribe. The stream ends |
 
-Status codes: 401 for bad or missing credentials, 403 when no policy grants the table or a filter touches a hidden column, 404 for an untracked table, 400 for a malformed query, 503 when the subscriber limit is reached or the server is shutting down. The stream also ends when the JWT's `exp` passes, so clients must reconnect with a fresh token.
+Status codes: 401 for bad or missing credentials, 403 when no policy grants the table or a filter touches a hidden column, 404 for an untracked table, 400 for a malformed query, 410 for a connection that no longer exists, 503 when the subscriber limit is reached or the server is shutting down. The stream also ends when the JWT's `exp` passes, so clients must reconnect with a fresh token.
 
 ## Security model
 
@@ -251,6 +292,6 @@ go test -run '^$' -fuzz FuzzParseQuery . # also FuzzVerifyJWT, FuzzCompare
 - Call `Track` on every start and again after changing a table's columns (it's idempotent). `AddPolicy` needs the table to be tracked first, and policies apply to subscriptions created afterwards.
 - BLOB values appear hex-encoded in records, because JSON can't hold raw bytes.
 - Don't open the database with `cache=shared` (`sqlite.WithFile` doesn't). A shared cache makes connections lock whole tables instead of using WAL snapshots: readers wait while a writer is active, and a read transaction that touches several tables can deadlock with a writer that locks them in the opposite order.
-- Run the server behind HTTP/2 when browsers open several streams. HTTP/1.1 allows only about 6 connections per origin, so prefer one stream with several `table=` parameters.
+- HTTP/1.1 browsers allow only about 6 connections per origin, shared by every tab. Give each page one connection (`openConnection`) and put its subscriptions on it, or serve over HTTP/2, where streams share a single connection.
 - `http.Server.Shutdown` doesn't interrupt streaming handlers. Call `engine.Close()` from `RegisterOnShutdown`, as `examples/chat` does.
 - Tokens in `?access_token=` can end up in access logs. Use short-lived tokens.
