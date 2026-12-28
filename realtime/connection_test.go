@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -391,5 +392,111 @@ func TestConnectionNeverSplitsATransactionAcrossSubscriptions(t *testing.T) {
 		}
 		unit = nil
 		units++
+	}
+}
+
+// A control request can close a subscription while the writer is busy with
+// it. That ends the subscription, never the connection and the others on it.
+func TestConnectionSurvivesClosingWhileWriting(t *testing.T) {
+	const (
+		cards = `{"id":"cards","tables":[{"table":"cards"}],"snapshot":true}`
+		notes = `{"id":"notes","tables":[{"table":"notes"}]}`
+	)
+	for _, tc := range []struct {
+		name  string
+		close func(c *connection) error
+		want  []string
+	}{
+		{"unsubscribe", func(c *connection) error {
+			c.remove([]string{"cards"})
+			return nil
+		}, []string{"cards:unsubscribed -"}},
+		{"replace", func(c *connection) error {
+			v, err := c.newView(context.Background(), "cards", live("cards"))
+			if err != nil {
+				return err
+			}
+			return c.add([]*connView{v})
+		}, []string{"cards:ready -"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				e    *Engine
+				once sync.Once
+			)
+			result := make(chan error, 1)
+			// runs on the writer, between its write and its check of the
+			// subscriptions it wrote
+			testFlushHook = func() {
+				once.Do(func() {
+					e.connsMu.Lock()
+					var c *connection
+					for _, c = range e.conns {
+					}
+					e.connsMu.Unlock()
+					result <- tc.close(c)
+				})
+			}
+			t.Cleanup(func() { testFlushHook = nil })
+
+			var base string
+			e, base = muxEngine(t)
+			c := dial(t, connectURL(base, cards, notes), token(t, "alice", "user"), "")
+			connID(t, c)
+			expectFrames(t, c, "notes:ready -", "cards:snapshot -", "cards:ready 0")
+			if err := <-result; err != nil {
+				t.Fatal(err)
+			}
+			// a dropped connection would show as another "connected" frame
+			expectFrames(t, c, tc.want...)
+			script(t, e, `INSERT INTO notes (owner, body) VALUES ('alice', 'still here')`)
+			// any id: a checkpoint of "cards" may close the transaction
+			expectFrames(t, c, "notes:change *")
+		})
+	}
+}
+
+// The same while the writer replays the history of the closed subscription.
+func TestNextUnitSkipsClosedSubscription(t *testing.T) {
+	e, _ := muxEngine(t)
+	script(t, e, `INSERT INTO cards (board, title) VALUES ('b', 'one')`)
+	script(t, e, `INSERT INTO notes (owner, body) VALUES ('alice', 'two')`)
+
+	c := e.openConnection(&Principal{ID: "alice", Roles: []string{"user"}})
+	defer c.close()
+	var views []*connView
+	for _, table := range []string{"cards", "notes"} {
+		req := live(table)
+		req.Since = 0
+		v, err := c.newView(t.Context(), table, req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		views = append(views, v)
+	}
+	if err := c.add(views); err != nil {
+		t.Fatal(err)
+	}
+	// the replay is only needed for what the hub had dispatched already
+	for _, v := range views {
+		if !v.sub.replaying {
+			v.sub.replaying, v.sub.replayNext, v.sub.start = true, 0, 2
+		}
+	}
+	c.remove([]string{"cards"})
+
+	unit, err := nextUnit(t.Context(), views, 2)
+	if err != nil {
+		t.Fatalf("one closed subscription failed the connection: %v", err)
+	}
+	if len(unit) != 1 || unit[0].view != "notes" {
+		t.Fatalf("unit = %+v", unit)
+	}
+
+	// falling behind still ends the connection: the client must resume
+	views[1].sub.fail(ErrSlowConsumer)
+	views[1].sub.replaying, views[1].sub.replayNext, views[1].sub.start = true, 0, 2
+	if _, err := nextUnit(t.Context(), views, 2); !errors.Is(err, ErrSlowConsumer) {
+		t.Fatalf("err = %v, want ErrSlowConsumer", err)
 	}
 }
