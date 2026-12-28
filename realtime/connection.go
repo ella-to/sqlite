@@ -374,9 +374,12 @@ func (c *connection) serve(ctx context.Context, pusher *sse.HttpPusher, maxBatch
 			return err
 		}
 		for _, v := range live {
-			if err := v.sub.Err(); err != nil {
+			if err := v.sub.Err(); err != nil && !errors.Is(err, ErrClosed) {
 				return err // fell behind: the client reconnects and resumes
 			}
+			// ErrClosed: a control request removed or replaced v since
+			// current was read, and its wake is pending: the next round
+			// drops v. (When the engine closes, the select below returns.)
 		}
 		if units == maxBatch {
 			continue
@@ -416,6 +419,9 @@ func (v *connView) peek(ctx context.Context) (unitItem, bool, error) {
 		s := v.sub
 		for s.replaying && v.head == nil {
 			u, err := s.nextReplay(ctx)
+			if errors.Is(err, ErrClosed) {
+				return unitItem{}, false, nil // v is being dropped, see serve
+			}
 			if err != nil {
 				return unitItem{}, false, err
 			}
