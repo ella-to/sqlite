@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"reflect"
+	"strconv"
 	"testing"
 )
 
@@ -105,6 +106,19 @@ func FuzzDecodeRow(f *testing.F) {
 			if (err != nil) != (wantErr != nil) || string(got) != string(want) {
 				t.Fatalf("%#v encoded as %s (%v), want %s (%v)", v, got, err, want, wantErr)
 			}
+		}
+	})
+}
+
+func FuzzMaybeNumber(f *testing.F) {
+	for _, s := range []string{"", "1", "-1", "+.5", "inf", "-Infinity", "NaN", "0x1p-2", "u1", " 1", "_1"} {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, s string) {
+		_, intErr := strconv.ParseInt(s, 10, 64)
+		_, floatErr := strconv.ParseFloat(s, 64)
+		if (intErr == nil || floatErr == nil) && !maybeNumber(s) {
+			t.Fatalf("%q is a number", s)
 		}
 	})
 }
