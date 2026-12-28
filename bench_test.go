@@ -88,3 +88,26 @@ func BenchmarkLoadJsonStruct(b *testing.B) {
 	}
 	_ = stmt.Reset()
 }
+
+// BenchmarkSave opens and releases a savepoint around nothing.
+func BenchmarkSave(b *testing.B) {
+	ctx := context.Background()
+	db, err := sqlite.New(ctx, sqlite.WithFile(filepath.Join(b.TempDir(), "b.db")), sqlite.WithPoolSize(1))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer conn.Done()
+	b.ReportAllocs()
+	for b.Loop() {
+		var err error
+		conn.Save()(&err)
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

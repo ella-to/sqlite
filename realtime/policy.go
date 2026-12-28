@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 
 	"ella.to/sqlite"
 )
@@ -442,24 +441,27 @@ func (r *existsRule) columns() []string {
 }
 
 func (r *existsRule) eval(ec *evalCtx, p *Principal, row Row) (bool, error) {
-	args := make([]any, len(r.args))
-	var key strings.Builder
-	key.WriteString(r.query)
-	for i, a := range r.args {
-		var v any
-		switch a := a.(type) {
-		case Col:
-			v = sqlArg(row[string(a)])
-		default:
-			v = resolve(a, p)
+	key := ec.keyBuf[:0]
+	for _, a := range r.args {
+		if c, ok := a.(Col); ok {
+			key = appendMemoKey(key, row[string(c)])
+		} else {
+			key = appendMemoKey(key, resolve(a, p))
 		}
-		args[i] = v
-		key.WriteByte(0)
-		fmt.Fprintf(&key, "%T:%v", v, v)
 	}
-	k := key.String()
-	if v, ok := ec.memo[k]; ok {
+	ec.keyBuf = key
+	if v, ok := ec.memo[memoKey{r, string(key)}]; ok { // does not allocate
 		return v, nil
+	}
+	k := memoKey{r, string(key)}
+
+	args := make([]any, len(r.args))
+	for i, a := range r.args {
+		if c, ok := a.(Col); ok {
+			args[i] = sqlArg(row[string(c)])
+		} else {
+			args[i] = resolve(a, p)
+		}
 	}
 	conn, err := ec.conn()
 	if err != nil {
@@ -474,6 +476,40 @@ func (r *existsRule) eval(ec *evalCtx, p *Principal, row Row) (bool, error) {
 	}
 	ec.memo[k] = n != 0
 	return n != 0, nil
+}
+
+// memoKey identifies the result of one Exists rule for one argument set.
+type memoKey struct {
+	rule *existsRule
+	args string
+}
+
+// appendMemoKey appends an encoding of v that differs for arguments that may
+// bind differently. Text is length prefixed: a value can hold any byte, and
+// must never make two argument lists look the same.
+func appendMemoKey(dst []byte, v any) []byte {
+	var tag byte
+	var text string
+	switch v := v.(type) {
+	case nil:
+		return append(dst, 'z')
+	case int:
+		return append(strconv.AppendInt(append(dst, 'i'), int64(v), 10), ';')
+	case int64:
+		return append(strconv.AppendInt(append(dst, 'i'), v, 10), ';')
+	case float64: // numeric JWT claims
+		return append(strconv.AppendFloat(append(dst, 'f'), v, 'g', -1, 64), ';')
+	case string:
+		tag, text = 's', v
+	case json.Number:
+		tag, text = 'n', string(v)
+	default:
+		tag, text = 'v', fmt.Sprintf("%T:%v", v, v)
+	}
+	dst = append(dst, tag)
+	dst = strconv.AppendInt(dst, int64(len(text)), 10)
+	dst = append(dst, ':')
+	return append(dst, text...)
 }
 
 // testExistsHook, when set by tests, runs before every Exists query.
@@ -504,12 +540,14 @@ func sqlArg(v any) any {
 type evalCtx struct {
 	ctx   context.Context
 	c     *sqlite.Conn
-	memo  map[string]bool
+	memo  map[memoKey]bool
 	roles map[string]struct{}
+
+	keyBuf []byte // scratch for building memo keys
 }
 
 func newEvalCtx(ctx context.Context, conn *sqlite.Conn) *evalCtx {
-	return &evalCtx{ctx: ctx, c: conn, memo: map[string]bool{}}
+	return &evalCtx{ctx: ctx, c: conn, memo: map[memoKey]bool{}}
 }
 
 func (ec *evalCtx) conn() (*sqlite.Conn, error) {

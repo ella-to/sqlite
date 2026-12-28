@@ -90,6 +90,9 @@ func (n norm) asNumber() (norm, bool) {
 	case kInt, kFloat:
 		return n, true
 	case kString:
+		if !maybeNumber(n.s) {
+			return n, false
+		}
 		if i, err := strconv.ParseInt(n.s, 10, 64); err == nil {
 			return norm{k: kInt, i: i}, true
 		}
@@ -98,6 +101,21 @@ func (n norm) asNumber() (norm, bool) {
 		}
 	}
 	return n, false
+}
+
+// maybeNumber reports whether s starts like something strconv parses as a
+// number, "inf" and "nan" included. Failed parses allocate, and comparing a
+// number with an id like "user-42" fails for every subscriber.
+func maybeNumber(s string) bool {
+	if s == "" {
+		return false
+	}
+	switch c := s[0]; c {
+	case '+', '-', '.', 'i', 'I', 'n', 'N':
+		return true
+	default:
+		return '0' <= c && c <= '9'
+	}
 }
 
 // compare orders a and b. ok is false when either side is NULL, mirroring
