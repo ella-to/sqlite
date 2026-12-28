@@ -474,3 +474,40 @@ func TestEventsAreSharedAcrossIdenticalViews(t *testing.T) {
 		t.Fatal("identical views should share one encoded event")
 	}
 }
+
+// The memo of an Exists rule must tell argument lists apart whatever bytes
+// their values hold: mixing two up would grant one principal's access to
+// another.
+func TestExistsMemoSeparatesArguments(t *testing.T) {
+	db := newDB(t)
+	mustScript(t, db, `CREATE TABLE grants (a TEXT, b TEXT); `)
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Done()
+	allowed := [2]string{"x\x00string:y", "z"}
+	stmt, err := conn.Prepare(t.Context(), `INSERT INTO grants VALUES (?, ?)`, allowed[0], allowed[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Step(); err != nil {
+		t.Fatal(err)
+	}
+
+	rule := Exists(`SELECT 1 FROM grants WHERE a = ? AND b = ?`, Col("a"), Claim("b"))
+	ec := newEvalCtx(t.Context(), conn)
+	for _, tc := range []struct {
+		args [2]string
+		want bool
+	}{
+		{allowed, true},
+		{[2]string{"x", "y\x00string:z"}, false},
+		{allowed, true},
+	} {
+		got, err := rule.eval(ec, &Principal{Claims: map[string]any{"b": tc.args[1]}}, Row{"a": tc.args[0]})
+		if err != nil || got != tc.want {
+			t.Fatalf("%q: got %v, %v; want %v", tc.args, got, err, tc.want)
+		}
+	}
+}
