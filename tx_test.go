@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"ella.to/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -131,4 +132,108 @@ func TestConnDoneTwice(t *testing.T) {
 	conn, err = db.Conn(context.Background())
 	require.NoError(t, err)
 	conn.Done()
+}
+
+func insertValue(ctx context.Context, conn *sqlite.Conn, v int) error {
+	stmt, err := conn.Prepare(ctx, "INSERT INTO t (v) VALUES (?);", v)
+	if err != nil {
+		return err
+	}
+	_, err = stmt.Step()
+	return err
+}
+
+func TestSaveRollsBackAndRepanics(t *testing.T) {
+	ctx := context.Background()
+	db := newFileDB(t)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Done()
+	require.NoError(t, conn.ExecScript("CREATE TABLE t (v INTEGER);"))
+
+	assert.PanicsWithValue(t, "boom", func() {
+		var err error
+		defer conn.Save()(&err)
+		require.NoError(t, insertValue(ctx, conn, 1))
+		panic("boom")
+	})
+	assert.Equal(t, int64(0), countRows(t, conn, "t"))
+}
+
+// Every savepoint has the same name: the inner one must roll back alone.
+func TestSaveNested(t *testing.T) {
+	ctx := context.Background()
+	db := newFileDB(t)
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	defer conn.Done()
+	require.NoError(t, conn.ExecScript("CREATE TABLE t (v INTEGER);"))
+
+	err = func() (err error) {
+		defer conn.Save()(&err)
+		if err := insertValue(ctx, conn, 1); err != nil {
+			return err
+		}
+		inner := func() (err error) {
+			defer conn.Save()(&err)
+			if err := insertValue(ctx, conn, 2); err != nil {
+				return err
+			}
+			return errors.New("inner")
+		}()
+		assert.EqualError(t, inner, "inner")
+		return insertValue(ctx, conn, 3)
+	}()
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), countRows(t, conn, "t"))
+
+	err = func() (err error) {
+		defer conn.Save()(&err)
+		if err := func() (err error) {
+			defer conn.Save()(&err)
+			return insertValue(ctx, conn, 4)
+		}(); err != nil {
+			return err
+		}
+		return errors.New("outer")
+	}()
+	assert.EqualError(t, err, "outer")
+	assert.Equal(t, int64(2), countRows(t, conn, "t"))
+}
+
+func TestSaveAfterCancel(t *testing.T) {
+	db := newFileDB(t, sqlite.WithPoolSize(1))
+	require.NoError(t, sqlite.RunScript(context.Background(), db, "CREATE TABLE t (v INTEGER);"))
+
+	// cancelled before Save: reported through the error, no panic
+	ctx, cancel := context.WithCancel(context.Background())
+	conn, err := db.Conn(ctx)
+	require.NoError(t, err)
+	cancel()
+	require.Eventually(t, func() bool {
+		var err error
+		conn.Save()(&err)
+		return err != nil
+	}, 5*time.Second, time.Millisecond)
+	conn.Done()
+
+	// cancelled inside: the work is rolled back
+	ctx, cancel = context.WithCancel(context.Background())
+	conn, err = db.Conn(ctx)
+	require.NoError(t, err)
+	err = func() (err error) {
+		defer conn.Save()(&err)
+		if err := insertValue(ctx, conn, 1); err != nil {
+			return err
+		}
+		cancel()
+		return ctx.Err()
+	}()
+	assert.ErrorIs(t, err, context.Canceled)
+	conn.Done()
+
+	conn, err = db.Conn(context.Background())
+	require.NoError(t, err)
+	defer conn.Done()
+	assert.Equal(t, int64(0), countRows(t, conn, "t"))
 }

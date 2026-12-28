@@ -35,7 +35,67 @@ type Conn struct {
 // The savepoint must be opened before the statements run, which is why Save
 // is called eagerly and only the returned function is deferred.
 func (c *Conn) Save() func(*error) {
-	return sqlitex.Save(c.conn)
+	conn := c.conn
+	if err := sqlitex.Execute(conn, savepointSQL, nil); err != nil {
+		if sqlite.ErrCode(err) == sqlite.ResultInterrupt {
+			return func(errp *error) {
+				if *errp == nil {
+					*errp = err
+				}
+			}
+		}
+		panic(err)
+	}
+	return func(errp *error) {
+		// recover only works here, in the function the caller defers
+		endSavepoint(conn, errp, recover())
+	}
+}
+
+// Save is sqlitex.Save with a fixed savepoint name. sqlitex names the
+// savepoint after its caller, which is always Conn.Save here, and pays for
+// it with a stack walk and formatted SQL on every call. Reusing one name is
+// safe: RELEASE and ROLLBACK TO pick the innermost savepoint that has it.
+const (
+	savepointSQL         = `SAVEPOINT "ella.to/sqlite.Save";`
+	releaseSavepointSQL  = `RELEASE "ella.to/sqlite.Save";`
+	rollbackSavepointSQL = `ROLLBACK TO "ella.to/sqlite.Save";`
+)
+
+// endSavepoint releases the savepoint when *errp is nil and rolls it back
+// otherwise, or when the function that deferred it panicked.
+func endSavepoint(conn *sqlite.Conn, errp *error, panicked any) {
+	// When AutocommitEnabled, an interrupted statement, or a COMMIT or
+	// ROLLBACK run by the user, already ended the transaction: nothing is
+	// left to release.
+	if !conn.AutocommitEnabled() {
+		released := false
+		if *errp == nil && panicked == nil {
+			*errp = sqlitex.Execute(conn, releaseSavepointSQL, nil)
+			released = *errp == nil || conn.AutocommitEnabled()
+		}
+		if !released {
+			rollbackSavepoint(conn, *errp)
+		}
+	}
+	if panicked != nil {
+		panic(panicked)
+	}
+}
+
+func rollbackSavepoint(conn *sqlite.Conn, cause error) {
+	// must run even when the connection has been interrupted
+	oldDoneCh := conn.SetInterrupt(nil)
+	defer conn.SetInterrupt(oldDoneCh)
+
+	for _, query := range []string{rollbackSavepointSQL, releaseSavepointSQL} {
+		if err := sqlitex.Execute(conn, query, nil); err != nil {
+			if cause != nil {
+				panic(cause.Error() + "\n\t" + err.Error())
+			}
+			panic(err.Error())
+		}
+	}
 }
 
 // Immediate starts a BEGIN IMMEDIATE transaction, taking the database write
