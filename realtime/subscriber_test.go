@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"sync"
 	"testing"
 	"time"
@@ -460,5 +461,64 @@ func waitHead(t *testing.T, e *Engine, id int64) {
 		}
 		e.Notify()
 		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Subscribers leave in any order; the hub's lists must keep exactly the
+// others.
+func TestHubListsAfterRandomRemoval(t *testing.T) {
+	e := newEngine(t, nil, WithPollInterval(0))
+	mustScript(t, e.DB(), `CREATE TABLE a (id INTEGER PRIMARY KEY); CREATE TABLE b (id INTEGER PRIMARY KEY)`)
+	for _, table := range []string{"a", "b"} {
+		mustTrack(t, e, table)
+		mustPolicy(t, e, table, Policy{Roles: []string{"user"}})
+	}
+	p := &Principal{ID: "u", Roles: []string{"user"}}
+	h := e.hub
+	check := func(alive map[*Subscriber]bool) {
+		t.Helper()
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		want := map[string]int{}
+		for s := range alive {
+			for name := range s.tables {
+				want[name]++
+			}
+		}
+		if len(h.subs) != len(alive) || len(h.byTable) != len(want) {
+			t.Fatalf("%d subscribers on %d tables, want %d on %d", len(h.subs), len(h.byTable), len(alive), len(want))
+		}
+		for name, list := range h.byTable {
+			if len(list) != want[name] {
+				t.Fatalf("%s has %d entries, want %d", name, len(list), want[name])
+			}
+			for i, en := range list {
+				if !alive[en.sub] || en.sub.tables[name] != en.ts || en.ts.pos != i {
+					t.Fatalf("%s[%d] is wrong", name, i)
+				}
+			}
+		}
+	}
+
+	rng := rand.New(rand.NewPCG(1, 2))
+	alive := map[*Subscriber]bool{}
+	reqs := []Request{live("a"), live("b"), live("a", "b")}
+	for range 500 {
+		if len(alive) == 0 || rng.IntN(5) < 3 {
+			alive[mustSubscribe(t, e, p, reqs[rng.IntN(len(reqs))])] = true
+		} else {
+			for s := range alive { // map order: any of them
+				s.Close()
+				s.Close() // again: a no-op
+				delete(alive, s)
+				break
+			}
+		}
+		check(alive)
+	}
+	for s := range alive {
+		s.Close()
+		delete(alive, s)
+		check(alive)
 	}
 }

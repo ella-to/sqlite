@@ -1,7 +1,6 @@
 package realtime
 
 import (
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -347,7 +346,9 @@ func (h *hub) register(s *Subscriber) (int64, error) {
 	s.lastQueued = start
 	h.subs[s] = struct{}{}
 	for _, ts := range s.tables {
-		h.byTable[ts.info.name] = append(h.byTable[ts.info.name], entry{sub: s, ts: ts})
+		list := h.byTable[ts.info.name]
+		ts.pos = len(list)
+		h.byTable[ts.info.name] = append(list, entry{sub: s, ts: ts})
 	}
 	return start, nil
 }
@@ -365,10 +366,18 @@ func (h *hub) removeLocked(s *Subscriber) {
 	delete(h.subs, s)
 	s.dead = true
 	for _, ts := range s.tables {
+		// the last entry takes the place of the removed one, so leaving
+		// costs the same however many others stay
 		name := ts.info.name
-		h.byTable[name] = slices.DeleteFunc(h.byTable[name], func(en entry) bool { return en.sub == s })
-		if len(h.byTable[name]) == 0 {
+		list := h.byTable[name]
+		last := len(list) - 1
+		list[ts.pos] = list[last]
+		list[ts.pos].ts.pos = ts.pos
+		list[last] = entry{}
+		if last == 0 {
 			delete(h.byTable, name)
+		} else {
+			h.byTable[name] = list[:last]
 		}
 	}
 }

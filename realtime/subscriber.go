@@ -45,6 +45,8 @@ type tableSub struct {
 	policies []*Policy
 	full     bool // some policy allows every row and column
 	fast     bool // full and no filter: no row needs decoding
+
+	pos int // index in hub.byTable[info.name], guarded by hub.mu
 }
 
 // Subscriber receives the events of one subscription. Read them with Next
