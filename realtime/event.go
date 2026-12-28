@@ -3,6 +3,7 @@ package realtime
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -72,9 +73,7 @@ type Event struct {
 	// Data is the JSON payload sent to clients.
 	Data []byte
 
-	frame     []byte // SSE frame carrying id: ID (ends a transaction)
-	noIDOnce  sync.Once
-	noIDFrame []byte // SSE frame without id (inside a transaction)
+	frame []byte // SSE frame carrying id: ID (ends a transaction)
 
 	// single is the shared TxUpdate of a transaction made of this event
 	// alone, set by the hub so identical views share one update.
@@ -96,14 +95,8 @@ func (ev *Event) Frame() []byte { return ev.frame }
 // but the last: without an SSE id the client's Last-Event-ID keeps pointing
 // at the previous transaction boundary until the whole transaction is in.
 func (ev *Event) frameWithoutID() []byte {
-	ev.noIDOnce.Do(func() {
-		f, err := sse.AppendMessage(make([]byte, 0, len(ev.Data)+32), nil, EventChange, ev.Data)
-		if err != nil {
-			panic(err) // constant event name: cannot happen
-		}
-		ev.noIDFrame = f
-	})
-	return ev.noIDFrame
+	// the id is the first line of the frame
+	return ev.frame[bytes.IndexByte(ev.frame, '\n')+1:]
 }
 
 // TxUpdate is everything one committed transaction changed that a
@@ -247,7 +240,8 @@ func (c *Change) project(t *tableInfo, old bool, cols colset) (json.RawMessage, 
 // encode builds the JSON payload and the SSE frame once; every subscriber
 // with the same view writes these exact bytes.
 func (ev *Event) encode() {
-	d := make([]byte, 0, 96+len(ev.Table)+len(ev.Record)+len(ev.OldRecord))
+	bp := encodeBufPool.Get().(*[]byte)
+	d := slices.Grow((*bp)[:0], 96+len(ev.Table)+len(ev.Record)+len(ev.OldRecord))
 	d = append(d, `{"id":`...)
 	d = strconv.AppendInt(d, ev.ID, 10)
 	d = append(d, `,"table":`...)
@@ -268,8 +262,28 @@ func (ev *Event) encode() {
 	d = append(d, `,"tx":`...)
 	d = strconv.AppendInt(d, ev.Tx, 10)
 	d = append(d, '}')
-	ev.Data = d
 	ev.frame = mustFrame(ev.ID, EventChange, d)
+	ev.Data = frameData(ev.frame, d)
+	if cap(d) <= maxEncodeBufRetain {
+		*bp = d
+		encodeBufPool.Put(bp)
+	}
+}
+
+// encodeBufPool recycles the buffers payloads are built in before they are
+// copied into their frame.
+var encodeBufPool = sync.Pool{New: func() any { return new([]byte) }}
+
+const maxEncodeBufRetain = 64 << 10
+
+// frameData returns the payload d as a part of its frame, which ends in
+// "data: <d>\n\n", so that an event holds its payload once.
+func frameData(frame, d []byte) []byte {
+	end := len(frame) - len("\n\n")
+	if start := end - len(d); start >= 0 && bytes.Equal(frame[start:end], d) {
+		return frame[start:end:end]
+	}
+	return bytes.Clone(d) // a payload with line breaks is split over lines
 }
 
 func newCheckpoint(id int64) *TxUpdate {
