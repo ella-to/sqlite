@@ -55,19 +55,6 @@ func (c *Change) row(old bool) (Row, error) {
 	return c.newRow, c.newErr
 }
 
-func decodeRow(raw []byte) (Row, error) {
-	if len(raw) == 0 {
-		return Row{}, nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var r Row
-	if err := dec.Decode(&r); err != nil {
-		return nil, err
-	}
-	return r, nil
-}
-
 // Event is a change as seen by one subscriber: the operation may differ
 // from the stored change (an UPDATE moving a row into view is an INSERT) and
 // the records only hold the columns the subscriber may see.
@@ -250,11 +237,9 @@ func (c *Change) project(t *tableInfo, old bool, cols colset) (json.RawMessage, 
 		first = false
 		buf = appendJSONString(buf, name)
 		buf = append(buf, ':')
-		vb, err := json.Marshal(v)
-		if err != nil {
+		if buf, err = appendJSONValue(buf, v); err != nil {
 			return nil, err
 		}
-		buf = append(buf, vb...)
 	}
 	return append(buf, '}'), nil
 }
