@@ -264,6 +264,8 @@ Apple M2 Pro, `go test -bench .`, ranges over 4 runs:
 | Commit → delivered to subscriber (incl. the write) | 49–52 µs |
 | Event encoding | 283–290 ns, 2 allocs |
 
+These were measured before v0.2.20, which allocates a third to a half less memory per dispatched change and encodes events with 1 alloc. On a 2 vCPU Xeon at 2.30GHz it made decoding a row for the policy rules about 4.5 times faster, a memoised `Exists` check about 2.5 times faster, and commit to delivery 12% faster.
+
 Transaction ids cost about 2 µs per transaction plus 0.8 µs per captured row. A first design, with a marker table the triggers read, cost 13 µs per transaction, because every commit had to write an extra page; stamping the change rows instead reuses pages the transaction writes anyway.
 
 Delivery cost is mostly waking the receiving connection's goroutine, which a server pays anyway to write to that socket. Policy evaluation itself is the ~85 ns of the filtered-out case. One change fanned out to 10,000 subscribers takes about 1–5 ms.
@@ -282,9 +284,9 @@ Why it's fast:
 ## Testing
 
 ```sh
-go test -race ./...                      # 116 tests, ~91% coverage
+go test -race ./...                      # 141 tests, ~90% coverage
 go test -run '^$' -bench . .             # benchmarks
-go test -run '^$' -fuzz FuzzParseQuery . # also FuzzVerifyJWT, FuzzCompare
+go test -run '^$' -fuzz FuzzParseQuery . # also FuzzVerifyJWT, FuzzCompare, FuzzDecodeRow, FuzzMaybeNumber
 ```
 
 ## Notes and limitations
